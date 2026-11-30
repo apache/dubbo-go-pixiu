@@ -18,6 +18,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import {
   Activity,
   BarChart3,
@@ -78,6 +79,37 @@ const zhMap: Record<string, string> = {
 }
 type Section = (typeof nav)[number][0] | 'Settings' | 'Account'
 
+const sectionPaths: Record<Section, string> = {
+  Overview: '/gateway/overview',
+  'API routes': '/gateway/api-routes',
+  Clusters: '/gateway/clusters',
+  Listeners: '/gateway/listeners',
+  'Plugin groups': '/gateway/plugin-groups',
+  'Rate limiting': '/gateway/rate-limits',
+  'OPA policies': '/gateway/opa-policies',
+  Settings: '/gateway/settings',
+  Account: '/gateway/account',
+}
+
+function routeNameForPath(pathname: string): string | undefined {
+  const match = pathname.match(/^\/gateway\/api-routes\/([^/]+)\/?$/)
+  if (!match) return undefined
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return undefined
+  }
+}
+
+function sectionForPath(pathname: string): Section {
+  const path = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname
+  if (path === sectionPaths['API routes'] || routeNameForPath(path)) return 'API routes'
+  const entry = (Object.entries(sectionPaths) as [Section, string][]).find(
+    ([, sectionPath]) => sectionPath === path,
+  )
+  return entry?.[0] ?? 'Overview'
+}
+
 export function App() {
   return (
     <Providers>
@@ -87,7 +119,26 @@ export function App() {
 }
 
 function AppContent() {
-  const [section, setSection] = useState<Section>('Overview')
+  const location = useLocation()
+  const navigate = useNavigate()
+  const routeName = routeNameForPath(location.pathname)
+  const section = sectionForPath(location.pathname)
+  const openSection = useCallback(
+    (nextSection: Section) => {
+      const path = sectionPaths[nextSection]
+      navigate(path, { replace: location.pathname === path })
+    },
+    [location.pathname, navigate],
+  )
+  const openRoute = useCallback(
+    (name: string | null) => {
+      const path = name
+        ? `${sectionPaths['API routes']}/${encodeURIComponent(name)}`
+        : sectionPaths['API routes']
+      navigate(path, { replace: location.pathname === path })
+    },
+    [location.pathname, navigate],
+  )
   const [dark, setDark] = useState(true)
   const [language, setLanguage] = useState<'zh' | 'en'>('zh')
   const username = readSession()?.username || 'admin'
@@ -153,13 +204,20 @@ function AppContent() {
           language={language}
           tx={tx}
           counts={counts}
-          onRoutes={() => setSection('API routes')}
+          onRoutes={() => openSection('API routes')}
         />
       )
     }
 
     const sectionPages: Record<Exclude<Section, 'Overview'>, React.ReactNode> = {
-      'API routes': <ResourcePage locale={locale} onCountChange={updateResourceCount} />,
+      'API routes': (
+        <ResourcePage
+          locale={locale}
+          routeName={routeName}
+          onRouteSelect={openRoute}
+          onCountChange={updateResourceCount}
+        />
+      ),
       Clusters: <ClusterConfigPage locale={locale} />,
       Listeners: <ListenerConfigPage locale={locale} />,
       'Plugin groups': <PluginGroupConfigPage locale={locale} />,
@@ -169,7 +227,16 @@ function AppContent() {
       'OPA policies': <OpaPage locale={locale} />,
     }
     return sectionPages[section]
-  }, [section, language, locale, counts, updateResourceCount])
+  }, [
+    section,
+    language,
+    locale,
+    counts,
+    updateResourceCount,
+    routeName,
+    openRoute,
+    openSection,
+  ])
   return (
     <div
       className={`${dark ? 'app dark' : 'app'}${sidebarCollapsed ? ' sidebar-collapsed' : ''}${sidebarMotion !== 'idle' ? ` sidebar-${sidebarMotion}` : ''}`}
@@ -186,7 +253,7 @@ function AppContent() {
           {nav.map(([label, Icon]) => (
             <button
               className={section === label ? 'nav-item active' : 'nav-item'}
-              onClick={() => setSection(label)}
+              onClick={() => openSection(label)}
               key={label}
               title={sidebarCollapsed ? tx(label) : undefined}
               aria-label={tx(label)}
@@ -200,7 +267,7 @@ function AppContent() {
         <div className="sidebar-bottom">
           <button
             className={section === 'Account' ? 'nav-item active' : 'nav-item'}
-            onClick={() => setSection('Account')}
+            onClick={() => openSection('Account')}
             title={sidebarCollapsed ? tx('Account') : undefined}
             aria-label={tx('Account')}
           >
@@ -209,7 +276,7 @@ function AppContent() {
           </button>
           <button
             className={section === 'Settings' ? 'nav-item active' : 'nav-item'}
-            onClick={() => setSection('Settings')}
+            onClick={() => openSection('Settings')}
             title={sidebarCollapsed ? tx('Settings') : undefined}
             aria-label={tx('Settings')}
           >

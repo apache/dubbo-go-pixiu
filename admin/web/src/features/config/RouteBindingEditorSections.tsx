@@ -17,10 +17,13 @@
  * under the License.
  */
 
+import { useEffect, useState } from 'react'
 import {
   AlertCircle,
   ArrowLeft,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   FileCode2,
   GitCompareArrows,
@@ -72,6 +75,7 @@ type HeaderProps = {
   readonly busy: BusyAction
   readonly yamlError: string
   readonly actionsDisabled: boolean
+  readonly canCopyLink: boolean
   readonly onBack: () => void
   readonly onValidate: () => void
   readonly onSave: () => void
@@ -252,11 +256,36 @@ export function RouteEditorHeader({
   busy,
   yamlError,
   actionsDisabled,
+  canCopyLink,
   onBack,
   onValidate,
   onSave,
   onPublish,
 }: HeaderProps) {
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle')
+  useEffect(() => setCopyState('idle'), [routeLabel])
+  const copyLink = async () => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(window.location.href)
+      } else {
+        const input = document.createElement('textarea')
+        input.value = window.location.href
+        input.style.position = 'fixed'
+        input.style.opacity = '0'
+        document.body.append(input)
+        try {
+          input.select()
+          if (!document.execCommand('copy')) throw new Error('Copy failed')
+        } finally {
+          input.remove()
+        }
+      }
+      setCopyState('copied')
+    } catch {
+      setCopyState('error')
+    }
+  }
   return (
     <>
       <div className="route-editor-backbar">
@@ -268,6 +297,28 @@ export function RouteEditorHeader({
           className="route-editor-revisions"
           aria-label={isEnglish ? 'Route revisions' : '路由版本'}
         >
+          {canCopyLink && (
+            <button
+              className="secondary route-copy-link"
+              type="button"
+              onClick={() => void copyLink()}
+            >
+              {copyState === 'copied' ? <Check size={13} /> : <Copy size={13} />}
+              <span role="status" aria-live="polite">
+                {copyState === 'copied'
+                  ? isEnglish
+                    ? 'Copied'
+                    : '已复制'
+                  : copyState === 'error'
+                    ? isEnglish
+                      ? 'Copy failed'
+                      : '复制失败'
+                    : isEnglish
+                      ? 'Copy link'
+                      : '复制链接'}
+              </span>
+            </button>
+          )}
           <span className="route-revision draft">
             {isEnglish ? 'Draft rev' : '草稿 rev'} {publishStatus?.draftRevision || '-'}
           </span>
