@@ -945,7 +945,7 @@ export function ResourcePage({
                     </td>
                     <td>
                       <div className="row-actions route-row-actions">
-                        <button className="link-btn" onClick={() => void openEdit(row)}>
+                        <button className="link-btn" onClick={() => openEdit(row)}>
                           {tx('编辑')}
                         </button>
                         <button

@@ -243,6 +243,19 @@ function yamlSyncClass(yamlError: string) {
   return yamlError ? 'error' : 'synced'
 }
 
+type CopyState = 'idle' | 'copied' | 'error'
+
+function copyStateLabel(copyState: CopyState, isEnglish: boolean) {
+  if (copyState === 'copied') return isEnglish ? 'Copied' : '已复制'
+  if (copyState === 'error') return isEnglish ? 'Copy failed' : '复制失败'
+  return isEnglish ? 'Copy link' : '复制链接'
+}
+
+async function copyCurrentLocationToClipboard() {
+  if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable')
+  await navigator.clipboard.writeText(window.location.href)
+}
+
 export function RouteEditorHeader({
   isEnglish,
   routeLabel,
@@ -262,25 +275,11 @@ export function RouteEditorHeader({
   onSave,
   onPublish,
 }: HeaderProps) {
-  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle')
+  const [copyState, setCopyState] = useState<CopyState>('idle')
   useEffect(() => setCopyState('idle'), [routeLabel])
   const copyLink = async () => {
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(window.location.href)
-      } else {
-        const input = document.createElement('textarea')
-        input.value = window.location.href
-        input.style.position = 'fixed'
-        input.style.opacity = '0'
-        document.body.append(input)
-        try {
-          input.select()
-          if (!document.execCommand('copy')) throw new Error('Copy failed')
-        } finally {
-          input.remove()
-        }
-      }
+      await copyCurrentLocationToClipboard()
       setCopyState('copied')
     } catch {
       setCopyState('error')
@@ -301,21 +300,11 @@ export function RouteEditorHeader({
             <button
               className="secondary route-copy-link"
               type="button"
-              onClick={() => void copyLink()}
+              onClick={copyLink}
             >
               {copyState === 'copied' ? <Check size={13} /> : <Copy size={13} />}
               <span role="status" aria-live="polite">
-                {copyState === 'copied'
-                  ? isEnglish
-                    ? 'Copied'
-                    : '已复制'
-                  : copyState === 'error'
-                    ? isEnglish
-                      ? 'Copy failed'
-                      : '复制失败'
-                    : isEnglish
-                      ? 'Copy link'
-                      : '复制链接'}
+                {copyStateLabel(copyState, isEnglish)}
               </span>
             </button>
           )}

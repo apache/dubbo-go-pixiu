@@ -92,7 +92,7 @@ const sectionPaths: Record<Section, string> = {
 }
 
 function routeNameForPath(pathname: string): string | undefined {
-  const match = pathname.match(/^\/gateway\/api-routes\/([^/]+)\/?$/)
+  const match = /^\/gateway\/api-routes\/([^/]+)\/?$/.exec(pathname)
   if (!match) return undefined
   try {
     return decodeURIComponent(match[1])
@@ -102,7 +102,10 @@ function routeNameForPath(pathname: string): string | undefined {
 }
 
 function sectionForPath(pathname: string): Section {
-  const path = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname
+  let path = pathname
+  while (path.length > 1 && path.endsWith('/')) {
+    path = path.slice(0, -1)
+  }
   if (path === sectionPaths['API routes'] || routeNameForPath(path)) return 'API routes'
   const entry = (Object.entries(sectionPaths) as [Section, string][]).find(
     ([, sectionPath]) => sectionPath === path,
