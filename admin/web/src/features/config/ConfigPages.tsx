@@ -616,9 +616,13 @@ function routeRow(
 export function ResourcePage({
   onCountChange,
   locale,
+  routeName,
+  onRouteSelect,
 }: {
   onCountChange?: (count: number) => void
   locale: Locale
+  routeName?: string
+  onRouteSelect: (name: string | null) => void
 }) {
   const tx = (value: string) => translateText(locale, value)
   const title = locale === 'en-US' ? 'API routes' : 'API 路由'
@@ -679,6 +683,45 @@ export function ResourcePage({
   useEffect(() => {
     void load()
   }, [load])
+  useEffect(() => {
+    if (!routeName) {
+      setEditor((current) => (current?.mode === 'edit' ? null : current))
+      return
+    }
+    let active = true
+    setError('')
+    setEditor({
+      mode: 'edit',
+      name: routeName,
+      binding: null,
+      loading: true,
+      published: false,
+      publishStatus: null,
+    })
+    void Promise.all([
+      routeBindingApi.detail(routeName, 'draft'),
+      routeBindingApi.status(routeName),
+    ])
+      .then(([binding, routeStatus]) => {
+        if (!active) return
+        setEditor({
+          mode: 'edit',
+          name: routeName,
+          binding,
+          loading: false,
+          published: Boolean(routeStatus.publishedExists && !routeStatus.dirty),
+          publishStatus: routeStatus,
+        })
+      })
+      .catch((e: unknown) => {
+        if (!active) return
+        setError(e instanceof Error ? e.message : tx('加载路由详情失败'))
+        setEditor(null)
+      })
+    return () => {
+      active = false
+    }
+  }, [routeName, locale])
   const counts = useMemo(
     () => ({
       All: rows.length,
@@ -705,34 +748,7 @@ export function ResourcePage({
       published: false,
       publishStatus: null,
     })
-  const openEdit = async (row: RouteRow) => {
-    const name = row.binding.object.metadata.name
-    setEditor({
-      mode: 'edit',
-      name,
-      binding: null,
-      loading: true,
-      published: row.status === 'Published',
-      publishStatus: row.publishStatus,
-    })
-    try {
-      const [binding, routeStatus] = await Promise.all([
-        routeBindingApi.detail(name, 'draft'),
-        routeBindingApi.status(name),
-      ])
-      setEditor({
-        mode: 'edit',
-        name,
-        binding,
-        loading: false,
-        published: Boolean(routeStatus.publishedExists && !routeStatus.dirty),
-        publishStatus: routeStatus,
-      })
-    } catch (e) {
-      setError(e instanceof Error ? e.message : tx('加载路由详情失败'))
-      setEditor(null)
-    }
-  }
+  const openEdit = (row: RouteRow) => onRouteSelect(row.binding.object.metadata.name)
   const removeRoute = async (row: RouteRow) => {
     if (deletingRoute !== null) return
     const name = row.binding.object.metadata.name
@@ -789,9 +805,17 @@ export function ResourcePage({
         publishStatus={editor.publishStatus}
         onBack={() => {
           setEditor(null)
+          onRouteSelect(null)
           void load()
         }}
-        onSaved={() => load()}
+        onSaved={(saved) => {
+          if (
+            saved?.object.metadata.name &&
+            saved.object.metadata.name !== routeName
+          )
+            onRouteSelect(saved.object.metadata.name)
+          return load()
+        }}
       />
     )
   }
@@ -921,7 +945,7 @@ export function ResourcePage({
                     </td>
                     <td>
                       <div className="row-actions route-row-actions">
-                        <button className="link-btn" onClick={() => void openEdit(row)}>
+                        <button className="link-btn" onClick={() => openEdit(row)}>
                           {tx('编辑')}
                         </button>
                         <button

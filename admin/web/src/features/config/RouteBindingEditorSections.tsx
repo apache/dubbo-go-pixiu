@@ -17,10 +17,13 @@
  * under the License.
  */
 
+import { useEffect, useState } from 'react'
 import {
   AlertCircle,
   ArrowLeft,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   FileCode2,
   GitCompareArrows,
@@ -72,6 +75,7 @@ type HeaderProps = {
   readonly busy: BusyAction
   readonly yamlError: string
   readonly actionsDisabled: boolean
+  readonly canCopyLink: boolean
   readonly onBack: () => void
   readonly onValidate: () => void
   readonly onSave: () => void
@@ -239,6 +243,19 @@ function yamlSyncClass(yamlError: string) {
   return yamlError ? 'error' : 'synced'
 }
 
+type CopyState = 'idle' | 'copied' | 'error'
+
+function copyStateLabel(copyState: CopyState, isEnglish: boolean) {
+  if (copyState === 'copied') return isEnglish ? 'Copied' : '已复制'
+  if (copyState === 'error') return isEnglish ? 'Copy failed' : '复制失败'
+  return isEnglish ? 'Copy link' : '复制链接'
+}
+
+async function copyCurrentLocationToClipboard() {
+  if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable')
+  await navigator.clipboard.writeText(window.location.href)
+}
+
 export function RouteEditorHeader({
   isEnglish,
   routeLabel,
@@ -252,11 +269,22 @@ export function RouteEditorHeader({
   busy,
   yamlError,
   actionsDisabled,
+  canCopyLink,
   onBack,
   onValidate,
   onSave,
   onPublish,
 }: HeaderProps) {
+  const [copyState, setCopyState] = useState<CopyState>('idle')
+  useEffect(() => setCopyState('idle'), [routeLabel])
+  const copyLink = async () => {
+    try {
+      await copyCurrentLocationToClipboard()
+      setCopyState('copied')
+    } catch {
+      setCopyState('error')
+    }
+  }
   return (
     <>
       <div className="route-editor-backbar">
@@ -268,6 +296,18 @@ export function RouteEditorHeader({
           className="route-editor-revisions"
           aria-label={isEnglish ? 'Route revisions' : '路由版本'}
         >
+          {canCopyLink && (
+            <button
+              className="secondary route-copy-link"
+              type="button"
+              onClick={copyLink}
+            >
+              {copyState === 'copied' ? <Check size={13} /> : <Copy size={13} />}
+              <span role="status" aria-live="polite">
+                {copyStateLabel(copyState, isEnglish)}
+              </span>
+            </button>
+          )}
           <span className="route-revision draft">
             {isEnglish ? 'Draft rev' : '草稿 rev'} {publishStatus?.draftRevision || '-'}
           </span>
