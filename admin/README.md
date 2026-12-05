@@ -1,309 +1,149 @@
-# Pixiu-Admin Deployment and Configuration Guide
+# Pixiu Admin
 
 **English** | [中文](README_CN.md)
 
-**Pixiu-Admin** is a management platform based on the **Pixiu** ecosystem, primarily used for configuring, monitoring, and managing Pixiu gateway resources. It provides centralized management functionality via a web user interface and RESTful API. This document explains how to deploy and configure Pixiu-Admin in a Linux environment.
+**Pixiu Admin (v2)** is the visual control plane for Apache Dubbo-Go-Pixiu. The web UI is built with React, TypeScript, and Vite, while the Go backend provides schema-driven validation, draft management, diffing, atomic publishing, versioned rollback over `AdminRouteBinding`, and xDS snapshot delivery.
 
-For backend API documentation, please refer to [API.md](../admin/API.md).
+- Backend API Reference: [API.md](API.md) (Swagger UI: `http://127.0.0.1:8081/swagger/index.html`)
+- Frontend Development Guide: [web/README.md](web/README.md)
+- Developer Guides: [docs/developer/README.md](../docs/developer/README.md) (including [xds-operations.md](../docs/developer/xds-operations.md))
+- Reproducible HTTP -> Dubbo Sample: [apache/dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples/tree/main/admin)
 
-## Deployment Documentation
+---
 
-### Start Using Docker
+## 1. Quick Deployment
 
-First, ensure you are in the root directory of the project (the directory containing the Dockerfile). Then, start instantly with Docker Compose:
+### 1.1 Start with Docker Compose
+
+From the repository root:
 
 ```bash
 docker compose up -d
+docker compose ps
 ```
 
-### Admin JWT Signing Key
+To run the complete end-to-end HTTP -> Dubbo walkthrough (including a live Dubbo Provider, `dubboproxy`-enabled Pixiu gateway config, and one-click scripts), see [apache/dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples/tree/main/admin).
 
-If `DUBBOGO_PIXIU_JWT_SIGN_KEY` is unset or empty, Pixiu-Admin generates a random signing key in memory. This lets a single instance start without configuration, but restarting it invalidates existing admin JWTs. For persistent sessions or multiple replicas, supply the same unique random key of at least 32 bytes to every instance, preferably through a secret manager. For Docker Compose, keep it in a private `.env` file; `openssl rand -hex 32` can generate a suitable value. Do not commit that file.
+| Service | Port | Purpose |
+| --- | ---: | --- |
+| Admin Web | 8088 | React web console (`http://127.0.0.1:8088/login`) |
+| Admin API | 8081 | REST API and Swagger UI |
+| Admin xDS | 18000 | gRPC Delta ECDS management server |
+| Pixiu Gateway | 8888 | Data-plane HTTP listener |
+| etcd | 2379 / 2380 | Configuration store (and demo registry) |
+| MySQL | 3306 | Admin account database |
+| OPA | 8181 | Policy engine |
 
-An explicitly configured short key or the former shared default causes admin startup to fail. Tokens signed with the former default are not accepted after upgrading.
+> **Note**: Compose is configured for local development and evaluation. When Pixiu starts against an empty etcd store, `/pixiu/config/api/base` must exist (either created via `POST /config/api/base/` or `etcdctl put /pixiu/config/api/base 'name: pixiu'`).
 
-### Deploy from Source Code
+### 1.2 Admin JWT Signing Key
 
-If you prefer not to use Docker, you can download the source code by running:
+If `DUBBOGO_PIXIU_JWT_SIGN_KEY` is unset or empty, Pixiu Admin generates an in-memory random signing key per process. Single-instance setups start immediately, though restarts invalidate issued JWTs. For persistent sessions or multiple replicas, supply the same random key of at least 32 bytes (e.g. `openssl rand -hex 32` in a private `.env` file; never commit it). Short keys or legacy shared defaults are rejected at startup.
+
+### 1.3 Run from Source
+
+1. Ensure MySQL (initialized with [pixiu_demo.sql](resources/sql/pixiu_demo.sql)) and etcd are running (see [configs/admin_config.yaml](../configs/admin_config.yaml)).
+2. Start the Admin backend (pass both `-c` and `-a`):
 
 ```bash
-git clone https://github.com/apache/dubbo-go-pixiu
+go run ./cmd/admin/admin.go -c ./configs/admin_config.yaml -a ./configs/admin_config.yaml
 ```
 
-### Deploy etcd
-
-To manually deploy the etcd service, run the following command:
+3. Start the Web UI (serves on `8088` and proxies API calls to `http://127.0.0.1:8081`, configurable via `VITE_BACKEND_URL`):
 
 ```bash
-docker run -d -p 2379:2379 --env ALLOW_NONE_AUTHENTICATION=yes --name etcd bitnami/etcd
+cd admin/web
+npm ci
+npm run dev -- --host 0.0.0.0
 ```
 
-For M1/M1 Pro users, use the following command:
+4. Alternatively, follow the end-to-end **Dubbo Provider + etcd + Admin + Pixiu** example in [apache/dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples/tree/main/admin).
+
+---
+
+## 2. Sign In & Overview
+
+Open [http://127.0.0.1:8088/login](http://127.0.0.1:8088/login) and sign in with the default administrator account **`admin` / `pixiuadmin`** (seeded automatically if no `admin` user exists). Update the default password from **Account** in the lower-left sidebar after signing in.
+
+![Admin v2 Login](../docs/images/admin/v2-login.png)
+
+The **Overview** page summarizes API routes, clusters, listeners, and recent configuration changes:
+
+![Admin v2 Overview](../docs/images/admin/v2-overview.png)
+
+---
+
+## 3. API Route Lifecycle (HTTP -> Dubbo)
+
+Pixiu Admin manages routes through **`AdminRouteBinding`**, supporting structured form & YAML bidirectional sync, server-side validation, draft saving, field-level diffing, atomic single-route publishing, and historical rollback.
+
+### 3.1 Create & Validate a Route
+
+1. Go to **API routes** -> **+ New API route**.
+2. Fill in the **Form** tab (matching [admin_route_binding.yaml](../pkg/config/schema/testdata/admin_route_binding.yaml)):
+   - **Route name** (`metadata.name`): `user-get`
+   - **Protocol / Path / Method**: `HTTP`, `/api/v1/users/:id`, `GET`
+   - **Backend target**: `Application=UserProvider`, `Interface=com.example.UserService`, `Method=GetUser`, `Group=stable`, `Version=1.0.0`, `Timeout=1s`
+   - **Parameter mapping**: click **+ Add parameter** and enter `from=uri.id`, `position=0`, `Dubbo type=java.lang.String`
+3. Click **Validate** to verify schema & semantic checks pass, then click **Save draft** (`Draft rev` updates in the header).
+
+![API Route Structured Form](../docs/images/admin/v2-route-form.png)
+
+### 3.2 Bidirectional YAML Editing
+
+Switch to the **YAML** tab to edit the `AdminRouteBinding` document directly; valid updates sync back to the structured form:
+
+![AdminRouteBinding YAML Editor](../docs/images/admin/v2-route-yaml.png)
+
+### 3.3 Field-Level Diff & Runtime Preview
+
+- Open the **Diff** tab to inspect normalized field-level changes between the current draft and the published snapshot:
+
+![Pre-Publish Field Diff](../docs/images/admin/v2-route-diff.png)
+
+- Open the **Preview** tab to inspect the compiled legacy `api_config.yaml` output before publishing:
+
+![Runtime Config Preview](../docs/images/admin/v2-route-preview.png)
+
+### 3.4 Atomic Publish, History & Rollback
+
+Click **Publish** to atomically commit the published `AdminRouteBinding`, the compiled runtime `resources/*` keys, and an immutable history snapshot in a single etcd transaction. Switch to **History** to inspect revisions or roll back to any previous state (including deleted routes):
+
+![Publish History and Rollback](../docs/images/admin/v2-route-history.png)
+
+Returning to **API routes** lists `user-get` as **Published / Enabled**:
+
+![API Routes List](../docs/images/admin/v2-routes-list.png)
+
+### 3.5 Verify Gateway Forwarding
+
+With the demo Dubbo Provider and Pixiu Gateway running (see [apache/dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples/tree/main/admin)), send a request through Pixiu:
 
 ```bash
-docker run -d -p 2379:2379 --platform linux/amd64 --env ALLOW_NONE_AUTHENTICATION=yes --name etcd bitnami/etcd:3.5.1
+curl -i http://127.0.0.1:8888/api/v1/users/42
 ```
 
-### Run Admin
+Expected response from the live Dubbo provider:
 
-#### Run from Source Code
-
-Go to the project directory and run:
-
-```bash
-cd dubbo-go-pixiu
-# Run directly
-go run ./cmd/admin/admin.go -c /your/local/path/conf.yaml
-# Run in the background
-nohup go run ./cmd/admin/admin.go -c /your/local/path/conf.yaml &
+```json
+{"application":"UserProvider","group":"stable","id":"42","name":"pixiu-demo-user-42","version":"1.0.0"}
 ```
 
-#### Run Pixiu
-
-Default config can refer to [pixiu_with_admin_config.yaml](../configs/pixiu_with_admin_config.yaml)
-
-```bash
-go run ./cmd/pixiu/pixiu.go gateway start -c ./configs/pixiu_with_admin_config.yaml
-```
-
-### Test Running Admin Web
-
-Go to the `web` directory and install dependencies:
-
-```bash
-cd ./admin/web/
-npm ci  # Install the locked dependencies
-npm run dev -- --host 0.0.0.0  # Start the Vite development server
-```
-
-#### Admin Web Configuration
-
-The Vite development server listens on port `8088` and proxies Admin API requests to `http://127.0.0.1:8081` by default. Set `VITE_BACKEND_URL` to override the backend address, for example when running inside Docker Compose:
-
-```bash
-VITE_BACKEND_URL=http://127.0.0.1:8081 npm run dev -- --host 0.0.0.0
-```
-
-After running successfully, you can access the Admin web interface in the browser at [http://127.0.0.1:8088/login](http://127.0.0.1:8088/login).
-
-## II. Related Operations
-
-### Resource Management (Mapping)
-
-#### Create Mapping Configuration
-
-1. Click "Mapping Configuration" to enter the mapping configuration list interface.
-2. Click the "Add" button in the top right to create a new mapping configuration.
-
-![1.png](../docs/images/admin/1.png)
-
-Type the mapping configuration in the code editor and click "Confirm" to create it.
-
-![2.png](../docs/images/admin/2.png)
-
-#### Mapping Configuration Example
-
-```yaml
-path: '/api/v1/test-dubbo/user'
-type: restful
-description: user
-filters:
-  - filter0
-methods:
-  - httpVerb: GET
-    onAir: true
-    timeout: 1000ms
-    inboundRequest:
-      requestType: http
-      queryStrings:
-        - name: name
-          required: true
-    integrationRequest:
-      requestType: dubbo
-      mappingParams:
-        - name: queryStrings.name
-          mapTo: 0
-          mapType: "java.lang.String"
-      applicationName: "UserProvider"
-      interface: "com.ic.user.UserProvider"
-      method: "GetUserByName"
-      group: "test"
-      version: 1.0.0
-      clusterName: "test_dubbo"
-  - httpVerb: POST
-    onAir: true
-    timeout: 10s
-    inboundRequest:
-      requestType: http
-    integrationRequest:
-      requestType: dubbo
-      mappingParams:
-        - name: requestBody._all
-          mapTo: 0
-          mapType: "object"
-      applicationName: "UserProvider"
-      interface: "com.ic.user.UserProvider"
-      method: "CreateUser"
-      group: "test"
-      version: 1.0.0
-      clusterName: "test_dubbo"
-```
-
-#### View and Delete Mappings
-
-1. After refreshing the mapping list, you can view and delete configurations.
-
-![3.png](../docs/images/admin/3.png)
-
-2. Clicking "Delete" will remove the mapping configuration, while "View" will take you to the details page.
-
-![4.png](../docs/images/admin/4.png)
-
-#### Edit Mapping
-
-You can modify the mapping configuration in the edit area and click "Save" to apply changes.
-
-![5.png](../docs/images/admin/5.png)
-
-#### Method Mapping
-
-Click the "Add" button to add a new method mapping. Example:
-
-```yaml
-httpVerb: PUT
-onAir: true
-timeout: 10s
-inboundRequest:
-  requestType: http
-integrationRequest:
-  requestType: dubbo
-  mappingParams:
-    - name: requestBody._all
-      mapTo: 0
-      mapType: "object"
-  applicationName: "UserProvider"
-  interface: "com.ic.user.UserProvider"
-  method: "CreateUser"
-  group: "test"
-  version: 1.0.0
-  clusterName: "test_dubbo"
-```
-
-After confirming, the method mapping will appear in the list.
-
-![6.png](../docs/images/admin/6.png)
-
-#### View and Delete Method Mappings
-
-You can view detailed information of method mappings or delete them.
-
-For example, change the `httpVerb` of the second method mapping from POST to DELETE.
-
-![7.png](../docs/images/admin/7.png)
-
-Note: The ID cannot be modified, and even after saving changes, it will revert to the old value. Click "Confirm" to update the method mapping.
-
-![8.png](../docs/images/admin/8.png)
-
-### Manage Plugin Groups
-
-#### Create Plugin Group
-
-Click the "Plugin Configuration" menu on the left to view plugin-related configurations.
-
-![9.png](../docs/images/admin/9.png)
-
-Click the "Add" button in the top right to create a new plugin group.
-
-![10.png](../docs/images/admin/10.png)
-
-Plugin group configuration example:
-
-```yaml
-groupName: "group2"
-plugins:
-  - name: "rate limit"
-    version: "0.1.0"
-    priority: 1000
-    externalLookupName: "ExternalPluginRateLimit"
-  - name: "log"
-    version: "0.2.0"
-    priority: 2000
-    externalLookupName: "ExternalPluginLog"
-```
-
-After saving, the list will refresh to show the newly created plugin group.
-
-![11.png](../docs/images/admin/11.png)
-
-Similar to mapping configurations, you can click "View" to edit the plugin group configuration, or click "Delete" to remove the entire plugin group configuration.
-
-#### View and Delete Plugin Groups
-
-Click "View" to edit the plugin group configuration, or "Delete" to remove the plugin group.
-
-### Manage Rate Limiting Configuration
-
-#### Configure Rate Limiting
-
-Click the "Rate Limiting Configuration" menu to configure the rate-limiting components. Example configuration:
-
-![12.png](../docs/images/admin/12.png)
-
-```yaml
-resources:
-  - name: test-http
-    items:
-      - pattern: /api/v1/test-dubbo/user
-      - matchStrategy: 1
-        pattern: /api/*/test-dubbo/user
-rules:
-  - flowRule:
-      resource: ""
-      tokencalculatestrategy: 0
-      threshold: 100
-      enable: true
-```
-
-After saving, the rate-limiting configuration will take effect.
-
-![13.png](../docs/images/admin/13.png)
-
-### Manage OPA Policy Configuration
-
-#### Configure OPA Policy
-
-Click the "OPA Policy Configuration" menu to manage the OPA policy. You can change `policy_id`, synchronize the latest policy from the OPA server, and edit Rego policy content in the editor.
-
-![14.png](../docs/images/admin/14.png)
-
-After editing, click "Save" to upload the policy to OPA. You can also click "Delete" to remove the policy.
-
-![15.png](../docs/images/admin/15.png)
-
-## III. Pixiu Remote Configuration
-
-### Start and Configure
-
-Start Pixiu and specify the configuration file. In the configuration file, define the etcd address and configuration path:
-
-```yaml
-api_meta_config:
-  address: "127.0.0.1:2379"
-  api_config_path: "/pixiu/config/api"
-```
-
-### Test
-
-Create resource configurations in the admin panel and test Pixiu forwarding functionality using `curl`:
-
-```bash
-curl "http://127.0.0.1:8888/api/v1/test-dubbo/user?name=tc"
-curl -X POST "http://127.0.0.1:8888/api/v1/test-dubbo/user?name=tc"
-```
-
-If no matching service is found, an error message will be returned; if the configuration is correct, the service response will be returned.
+---
+
+## 4. Other Console Modules
+
+| Module | Current Capability & Boundary |
+| --- | --- |
+| **Clusters** | Listed and edited via the YAML drawer, stored under etcd `clusters/*`, and pushed via Admin xDS (`AdminCluster` schema exists in `pkg/config/schema/cluster.go`; structured UI/storage integration follows in a separate PR) |
+| **Listeners** | Listed and edited via the YAML drawer, stored under etcd `listeners/*`, and delivered via Admin xDS |
+| **OPA Policies** | Proxies Rego policy read/put/delete requests via `/config/api/opa/policy` |
+| **xDS Diagnostics** | Query `GET /config/api/xds/status` for listener status, snapshot version, and readiness/degradation state (see [xds-operations.md](../docs/developer/xds-operations.md)) |
+| **Plugin Groups / Rate Limiting** | UI pages are scaffolded; backend CRUD routes for generic plugin groups and rate limiting are not registered in the current router (`/config/api/plugin_group/publish` remains available) |
+| **Legacy Resource / Method APIs** | `/config/api/resource*` and `/config/api/resource/method*` endpoints remain supported for legacy clients; see [API.md](API.md) |
+
+---
 
 ## License
 
-This project is licensed under the Apache License 2.0.
+This project is licensed under the [Apache License 2.0](../LICENSE).
