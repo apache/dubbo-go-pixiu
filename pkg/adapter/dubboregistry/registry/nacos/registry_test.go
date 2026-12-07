@@ -75,14 +75,14 @@ func (m *mockNamingClient) closeCalls() int {
 
 // closeTrackingListener is a minimal registry.Listener that records Close.
 type closeTrackingListener struct {
-	closed bool
-	mu     sync.Mutex
+	closeCount int
+	mu         sync.Mutex
 }
 
 func (l *closeTrackingListener) Close() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.closed = true
+	l.closeCount++
 }
 
 func (l *closeTrackingListener) WatchAndHandle() {}
@@ -113,13 +113,13 @@ func TestDoUnsubscribeClosesClient(t *testing.T) {
 	reg.SetSvcListener("svc-1", svcListener)
 
 	assert.Equal(t, 0, client.closeCalls(), "client must not be closed before unsubscribe")
-	assert.False(t, listener.closed, "listener must not be closed before unsubscribe")
+	assert.Zero(t, listener.closeCount, "listener must not be closed before unsubscribe")
 
 	err := reg.DoUnsubscribe()
 	assert.NoError(t, err)
 
-	assert.True(t, listener.closed, "DoUnsubscribe must close the listener first")
-	assert.True(t, svcListener.closed, "DoUnsubscribe must close service-level listeners")
+	assert.Equal(t, 1, listener.closeCount, "DoUnsubscribe must close the listener first")
+	assert.Equal(t, 1, svcListener.closeCount, "DoUnsubscribe must close service-level listeners")
 	assert.Nil(t, reg.GetSvcListener("svc-1"), "DoUnsubscribe must remove closed service-level listeners")
 	assert.Equal(t, 1, client.closeCalls(),
 		"DoUnsubscribe must close the naming client to release the v2 gRPC connection")
@@ -138,7 +138,8 @@ func TestDoUnsubscribe_NoListener(t *testing.T) {
 
 	err := reg.DoUnsubscribe()
 	assert.Error(t, err)
-	assert.True(t, svcListener.closed, "missing primary listener must not skip service listener cleanup")
+	assert.ErrorIs(t, reg.DoUnsubscribe(), err)
+	assert.Equal(t, 1, svcListener.closeCount, "missing primary listener must not skip service listener cleanup")
 	assert.Nil(t, reg.GetSvcListener("svc-1"))
 	assert.Equal(t, 1, client.closeCalls(), "missing listener must not leak the naming client")
 }
@@ -200,7 +201,7 @@ func TestDoUnsubscribeStopsActiveListeners(t *testing.T) {
 }
 
 type lifecycleNamingClient struct {
-	naming_client.INamingClient
+	mockNamingClient
 
 	mu             sync.Mutex
 	services       nacosModel.ServiceList
@@ -250,6 +251,10 @@ func TestNacosRegistry_ApplicationLifecycle(t *testing.T) {
 	regConfig := &model.Registry{Group: "test-group", Namespace: "test-namespace"}
 	listener := newNacosAppListener(client, nil, regConfig, nil)
 	n := newLifecycleRegistry(registry.RegisteredTypeApplication, listener)
+	n.client = client
+	service := &closeTrackingListener{}
+	n.SetSvcListener("orders-app", service)
+	snapshot := n.GetAllSvcListener()
 
 	require.NoError(t, n.DoSubscribe())
 	require.Eventually(t, func() bool {
@@ -266,6 +271,11 @@ func TestNacosRegistry_ApplicationLifecycle(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+
+	assert.Equal(t, 1, client.closeCalls())
+	assert.Equal(t, 1, service.closeCount)
+	assert.Empty(t, n.GetAllSvcListener())
+	assert.Same(t, service, snapshot["orders-app"])
 
 	subscribed, unsubscribed := client.subscriptionCounts()
 	assert.Equal(t, 1, subscribed)
