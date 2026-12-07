@@ -135,7 +135,7 @@ flowchart LR
 
 1. **API 路由数据面链路（HTTP -> Dubbo）**：
    - Admin 发布 `AdminRouteBinding` 时，将编译后的 `Resource` 与 `Method` 写入 etcd `<root>/resources/*`。
-   - Pixiu 的 `dgp.filter.http.apiconfig` 过滤器通过 `api_meta_config` 持续 Watch `<root>` 下的键变更（注意：首次启动时 etcd 中需存在 `<root>/base` 键），实时更新内存路由表 `LocalMemoryAPIDiscoveryService`。
+   - Pixiu 的 `dgp.filter.http.apiconfig` 过滤器通过 `api_meta_config` 持续 Watch `<root>` 下的键变更（注意：首次启动时 etcd 根路径下需至少存在一个键；Admin 启动时会自动创建 `<root>/base`），实时更新内存路由表 `LocalMemoryAPIDiscoveryService`。
    - 流量命中路由后，交由 `dgp.filter.http.dubboproxy` 根据路由上的 `applicationName`、`interface`、`method`、`group`、`version` 与 `mappingParams` 提取 HTTP 参数，并通过 Listener 上配置的注册中心（如 `etcdv3`）发现 Dubbo Provider 实例完成泛化调用。
 2. **控制面 xDS 链路（Listener / Cluster）**：
    - `admin/core/xds.go` 监听 `<root>` 变更并触发 `SnapshotPublisher`，在内存构造并校验完整快照后，通过 gRPC Delta ECDS（默认端口 `18000`）推送到相同 `node_id` 的 Pixiu 网关；若候选配置校验失败，xDS 保留上一个可用快照并在 `/config/api/xds/status` 中标记 `degraded: true`。
