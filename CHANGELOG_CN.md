@@ -21,6 +21,10 @@
 
 ### 兼容性说明
 
+* 启用优雅关闭时，只要任一 Listener 关闭报错或整体关闭超时，网关现在都会以
+  `1` 退出，收到 SIGTERM 后也适用。成功关闭仍以 `0` 退出；此前关闭报错和超时
+  也以 `0` 退出。升级前请根据[关闭部署说明](docs/user/start.md#graceful-shutdown-and-exit-status)
+  检查编排及告警规则。
 * 导出的 `dao.GuestDao.CheckLogin()` 签名改为 `CheckLogin() error`。外部实现需要
   更新方法签名，调用方必须处理返回错误，不能在校验失败时放行会话。默认实现返回
   `dao.ErrSessionValidationNotImplemented`，可通过 `errors.Is` 区分会话校验

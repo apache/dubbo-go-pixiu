@@ -29,11 +29,15 @@ var ErrSessionValidationNotImplemented = errors.New("GuestDao.CheckLogin: sessio
 type GuestDao interface {
 	// Login login
 	Login(username, password string) (bool, int)
+	// EnsureUsernameUniqueIndex prevents duplicate usernames during concurrent registration.
+	EnsureUsernameUniqueIndex() error
+	// EnsureDefaultAdmin ensures the bootstrap administrator and migrates legacy roles once.
+	EnsureDefaultAdmin(username, password string) error
+	// Register creates an administrator account.
+	Register(username, password string) error
 	// CheckLogin validates the current session. Callers must handle errors,
 	// including ErrSessionValidationNotImplemented, without accepting the session.
 	CheckLogin() error
-	// Register register
-	Register(username, password string) error
 }
 
 // UserDao

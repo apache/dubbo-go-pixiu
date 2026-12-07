@@ -58,7 +58,7 @@ type RouteBindingEditorProps = {
   readonly published: boolean
   readonly publishStatus?: RouteBindingPublishStatus | null
   readonly onBack: () => void
-  readonly onSaved: () => void | Promise<void>
+  readonly onSaved: (saved?: RouteBinding) => void | Promise<void>
 }
 
 function createEmptyObject(): AdminRouteBindingObject {
@@ -471,7 +471,7 @@ export function RouteBindingEditor({
       } catch {
         // The draft was saved successfully. A status refresh is best effort.
       }
-      await onSaved()
+      await onSaved(saved)
       return saved
     } catch (error: unknown) {
       setIssues(errorIssues(error))
@@ -674,6 +674,7 @@ export function RouteBindingEditor({
         busy={busy}
         yamlError={yamlError}
         actionsDisabled={editorBlocked}
+        canCopyLink={mode === 'edit' && Boolean(object.metadata.name)}
         onBack={onBack}
         onValidate={() => void validate()}
         onSave={() => void saveDraft()}

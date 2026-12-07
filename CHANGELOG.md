@@ -24,6 +24,12 @@
 
 ### Compatibility Notes
 
+* With graceful shutdown enabled, the gateway now exits with code `1` if any
+  listener reports a shutdown error or the overall shutdown timeout expires,
+  including after SIGTERM. Successful shutdown still exits with code `0`;
+  previously shutdown errors and timeouts also exited with code `0`. See the
+  [shutdown deployment notes](docs/user/start.md#graceful-shutdown-and-exit-status)
+  before upgrading orchestration or alerting rules.
 * The exported `dao.GuestDao.CheckLogin()` signature is now `CheckLogin() error`.
   External implementations must update their method signatures, and callers must
   handle the returned error without accepting the session. The default implementation
