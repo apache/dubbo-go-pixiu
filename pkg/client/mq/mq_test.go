@@ -34,12 +34,13 @@ import (
 
 import (
 	"github.com/apache/dubbo-go-pixiu/pkg/client"
+	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
 	"github.com/apache/dubbo-go-pixiu/pkg/router"
 )
 
 func TestMQSubscriptionOutlivesRegistrationRequest(t *testing.T) {
 	for _, unsubscribe := range []bool{false, true} {
-		name := "client cancellation"
+		name := "client close"
 		if unsubscribe {
 			name = "unsubscribe"
 		}
@@ -50,11 +51,12 @@ func TestMQSubscriptionOutlivesRegistrationRequest(t *testing.T) {
 				return facade, nil
 			})
 			defer patches.Reset()
+			patches.ApplyFunc(NewKafkaProviderFacade, func(KafkaProducerConfig) (*KafkaProducerFacade, error) {
+				return &KafkaProducerFacade{}, nil
+			})
+			mqClient, err := NewMQClient(Config{MqType: constant.MQTypeKafka})
+			require.NoError(t, err)
 			group := t.Name()
-			t.Cleanup(func() { consumerFacadeMap.Delete(group) })
-			clientCtx, cancelClient := context.WithCancel(context.Background())
-			defer cancelClient()
-			mqClient := Client{ctx: clientCtx}
 			body, err := json.Marshal(MQSubscribeRequest{ConsumerGroup: group, TopicList: []string{"topic"}})
 			require.NoError(t, err)
 			requestCtx, cancelRequest := context.WithCancel(context.Background())
@@ -80,25 +82,29 @@ func TestMQSubscriptionOutlivesRegistrationRequest(t *testing.T) {
 			_, hasDeadline := consumeCtx.Deadline()
 			require.False(t, hasDeadline, "HTTP registration timeout must not bound subscription lifetime")
 			if unsubscribe {
-				body, err = json.Marshal(MQUnSubscribeRequest{ConsumerGroup: group})
+				unsubscribeBody, err := json.Marshal(MQUnSubscribeRequest{ConsumerGroup: group})
 				require.NoError(t, err)
 				api.Path = "unsubscribe/kafka/topic"
 				_, err = mqClient.Call(&client.Request{
-					IngressRequest: httptest.NewRequest("POST", "/unsubscribe/kafka/topic", bytes.NewReader(body)),
+					IngressRequest: httptest.NewRequest("POST", "/unsubscribe/kafka/topic", bytes.NewReader(unsubscribeBody)),
 					API:            api,
 				})
 				require.NoError(t, err)
-				_, exists := consumerFacadeMap.Load(group)
-				require.False(t, exists)
 			} else {
-				cancelClient()
+				require.NoError(t, mqClient.Close())
 			}
-			select {
-			case <-consumeCtx.Done():
-			case <-time.After(3 * time.Second):
-				t.Fatal("subscription did not stop")
-			}
-			stopTestFacade(t, facade)
+			require.ErrorIs(t, consumeCtx.Err(), context.Canceled)
+			require.Empty(t, mqClient.consumers.byGroup)
+			require.NoError(t, mqClient.Close())
+			require.Equal(t, 1, fake.closes)
+
+			retry := httptest.NewRequest("POST", "/subscribe/kafka/topic", bytes.NewReader(body))
+			_, err = mqClient.Call(&client.Request{
+				Context:        retry.Context(),
+				IngressRequest: retry,
+				API:            request.API,
+			})
+			require.ErrorIs(t, err, context.Canceled)
 		})
 	}
 }
