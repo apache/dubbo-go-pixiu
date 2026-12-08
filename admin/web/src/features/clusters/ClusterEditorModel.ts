@@ -95,26 +95,27 @@ export function parseClusterYaml(source: string, sourceId?: number): AdminCluste
 }
 
 export function stringifyClusterYaml(object: AdminClusterObject) {
-  const endpoint = object.spec.endpoint ?? {}
+  const spec = object.spec ?? {}
+  const endpoint = spec.endpoint ?? {}
   if (
-    Object.keys(object.spec).some((key) => !['type', 'endpoint'].includes(key)) ||
+    Object.keys(spec).some((key) => !['type', 'endpoint'].includes(key)) ||
     Object.keys(endpoint).some((key) => !['address', 'port'].includes(key))
   ) {
     return stringify(object)
   }
   return stringify({
     name: object.metadata.name,
-    type: object.spec.type ?? '',
-    address: object.spec.endpoint?.address ?? '',
-    port: object.spec.endpoint?.port ?? '',
+    type: spec.type ?? '',
+    address: spec.endpoint?.address ?? '',
+    port: spec.endpoint?.port ?? '',
   })
 }
 
 export function clusterFieldValue(object: AdminClusterObject, path: string): string {
   if (path === 'metadata.name') return object.metadata.name
-  if (path === 'spec.type') return object.spec.type ?? ''
-  if (path === 'spec.endpoint.address') return object.spec.endpoint?.address ?? ''
-  if (path === 'spec.endpoint.port') return String(object.spec.endpoint?.port ?? '')
+  if (path === 'spec.type') return object.spec?.type ?? ''
+  if (path === 'spec.endpoint.address') return object.spec?.endpoint?.address ?? ''
+  if (path === 'spec.endpoint.port') return String(object.spec?.endpoint?.port ?? '')
   return ''
 }
 
@@ -128,14 +129,14 @@ export function updateClusterField(
   if (path === 'spec.endpoint.address') {
     return {
       ...object,
-      spec: { ...object.spec, endpoint: { ...object.spec.endpoint, address: value } },
+      spec: { ...object.spec, endpoint: { ...object.spec?.endpoint, address: value } },
     }
   }
   if (path === 'spec.endpoint.port') {
     const number = /^\d+$/.test(value) ? Number(value) : value
     return {
       ...object,
-      spec: { ...object.spec, endpoint: { ...object.spec.endpoint, port: number } },
+      spec: { ...object.spec, endpoint: { ...object.spec?.endpoint, port: number } },
     }
   }
   return object

@@ -47,10 +47,10 @@ describe('Cluster form and YAML synchronization', () => {
   it('keeps incomplete and invalid draft values editable', () => {
     let object = emptyCluster()
     object = updateClusterField(object, 'spec.endpoint.port', 'bad-port')
-    expect(object.spec.endpoint?.port).toBe('bad-port')
+    expect(object.spec?.endpoint?.port).toBe('bad-port')
     expect(parseClusterYaml(stringifyClusterYaml(object))).toEqual(object)
     object = updateClusterField(object, 'spec.endpoint.port', '20880')
-    expect(object.spec.endpoint?.port).toBe(20880)
+    expect(object.spec?.endpoint?.port).toBe(20880)
   })
 
   it('rejects malformed and unknown YAML instead of dropping input', () => {

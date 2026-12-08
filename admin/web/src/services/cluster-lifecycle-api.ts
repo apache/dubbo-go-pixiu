@@ -26,7 +26,7 @@ export type AdminClusterObject = {
     type?: string
     endpoint?: { address?: string; port?: number | string }
     [key: string]: unknown
-  }
+  } | null
 }
 export type ClusterDraft = {
   id: string

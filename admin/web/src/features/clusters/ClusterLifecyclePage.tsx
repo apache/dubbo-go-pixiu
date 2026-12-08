@@ -510,7 +510,7 @@ export function ClusterLifecyclePage({ locale, onDirtyChange }: ClusterPageProps
             <button
               type="button"
               className="secondary"
-              disabled={Boolean(busy)}
+              disabled={Boolean(busy) || hasUnsavedChanges}
               onClick={() =>
                 void run('refresh', async () => {
                   if (current.draft) await refreshEditor(current.draft)
@@ -716,10 +716,10 @@ export function ClusterLifecyclePage({ locale, onDirtyChange }: ClusterPageProps
                 <td>
                   <b>{draft.object.metadata.name || label('未命名草稿', 'Unnamed draft')}</b>
                 </td>
-                <td>{draft.object.spec.type || '—'}</td>
+                <td>{draft.object.spec?.type || '—'}</td>
                 <td>
-                  {draft.object.spec.endpoint?.address || '—'}:
-                  {draft.object.spec.endpoint?.port || '—'}
+                  {draft.object.spec?.endpoint?.address || '—'}:
+                  {draft.object.spec?.endpoint?.port || '—'}
                 </td>
                 <td>{draftStatus(draft)}</td>
                 <td>
