@@ -77,6 +77,9 @@ func clusterRuntimeDigest(cluster legacyconfig.Cluster) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Every runtime Cluster and Listener write in this store advances this key in
+// its transaction. One revision comparison therefore guards scans of both
+// collections without exceeding etcd's transaction operation limit.
 func (s *ClusterDraftStore) lifecycleKey() string { return s.root + "/unpublished/cluster-generation" }
 func (s *ClusterDraftStore) counterKey() string   { return s.root + "/" + ClusterID }
 func (s *ClusterDraftStore) historyPrefix(runtimeID int) string {
@@ -133,13 +136,12 @@ func (s *ClusterDraftStore) runtimeEntries(ctx context.Context) ([]clusterRuntim
 	return entries, nil
 }
 
-func (s *ClusterDraftStore) listenerReferences(ctx context.Context, clusterName string) ([]clientv3.Cmp, bool, error) {
+func (s *ClusterDraftStore) listenerReferences(ctx context.Context, clusterName string) (bool, error) {
 	prefix := s.root + "/" + Listeners + "/"
 	response, err := s.kv.Get(ctx, prefix, clientv3.WithPrefix())
 	if err != nil {
-		return nil, false, fmt.Errorf("list published listeners: %w", err)
+		return false, fmt.Errorf("list published listeners: %w", err)
 	}
-	comparisons := make([]clientv3.Cmp, 0, len(response.Kvs))
 	referenced := false
 	for _, kv := range response.Kvs {
 		if strings.Contains(strings.TrimPrefix(string(kv.Key), prefix), "/") {
@@ -147,16 +149,15 @@ func (s *ClusterDraftStore) listenerReferences(ctx context.Context, clusterName 
 		}
 		var listener legacyconfig.Listener
 		if err := yaml.Unmarshal(kv.Value, &listener); err != nil {
-			return nil, false, fmt.Errorf("decode listener %q: %w", string(kv.Key), err)
+			return false, fmt.Errorf("decode listener %q: %w", string(kv.Key), err)
 		}
-		comparisons = append(comparisons, compareRevision(string(kv.Key), kv.ModRevision))
 		for _, route := range listener.RouteConfig.Routes {
 			if strings.TrimSpace(route.Route.Cluster) == clusterName {
 				referenced = true
 			}
 		}
 	}
-	return comparisons, referenced, nil
+	return referenced, nil
 }
 
 // ValidateNameAvailability checks the current runtime set before a preview.
@@ -223,7 +224,6 @@ func (s *ClusterDraftStore) publish(ctx context.Context, draft ClusterDraft, obj
 		if entry.cluster.ID > maxID {
 			maxID = entry.cluster.ID
 		}
-		comparisons = append(comparisons, compareRevision(string(entry.kv.Key), entry.kv.ModRevision))
 		if entry.cluster.ID == draft.SourceID {
 			source = entry
 		}
@@ -242,6 +242,8 @@ func (s *ClusterDraftStore) publish(ctx context.Context, draft ClusterDraft, obj
 		}
 		if source == nil {
 			comparisons = append(comparisons, compareRevision(s.runtimeKey(runtimeID), 0))
+		} else {
+			comparisons = append(comparisons, compareRevision(s.runtimeKey(runtimeID), source.kv.ModRevision))
 		}
 	} else {
 		counter, counterRevision, err := s.readNumber(ctx, s.counterKey())
@@ -256,14 +258,13 @@ func (s *ClusterDraftStore) publish(ctx context.Context, draft ClusterDraft, obj
 		operations = append(operations, clientv3.OpPut(s.counterKey(), strconv.Itoa(runtimeID)))
 	}
 	if source != nil && source.cluster.Name != compiled.Cluster.Name {
-		listenerComparisons, referenced, err := s.listenerReferences(ctx, strings.TrimSpace(source.cluster.Name))
+		referenced, err := s.listenerReferences(ctx, strings.TrimSpace(source.cluster.Name))
 		if err != nil {
 			return ClusterPublishResult{}, err
 		}
 		if referenced {
 			return ClusterPublishResult{}, fmt.Errorf("%w: %q", ErrClusterReferenced, source.cluster.Name)
 		}
-		comparisons = append(comparisons, listenerComparisons...)
 	}
 	runtime := compiled.RuntimeCluster(runtimeID)
 	runtimeYAML, err := yaml.Marshal(runtime)
@@ -382,7 +383,6 @@ func (s *ClusterDraftStore) CreateRuntime(ctx context.Context, cluster *legacyco
 		if entry.cluster.ID > maxID {
 			maxID = entry.cluster.ID
 		}
-		comparisons = append(comparisons, compareRevision(string(entry.kv.Key), entry.kv.ModRevision))
 	}
 	counter, counterRevision, err := s.readNumber(ctx, s.counterKey())
 	if err != nil {
@@ -431,7 +431,6 @@ func (s *ClusterDraftStore) UpdateRuntime(ctx context.Context, cluster *legacyco
 	comparisons := []clientv3.Cmp{compareRevision(s.lifecycleKey(), generationRevision)}
 	for i := range entries {
 		entry := &entries[i]
-		comparisons = append(comparisons, compareRevision(string(entry.kv.Key), entry.kv.ModRevision))
 		if entry.cluster.ID == cluster.ID {
 			source = entry
 		}
@@ -442,15 +441,15 @@ func (s *ClusterDraftStore) UpdateRuntime(ctx context.Context, cluster *legacyco
 	if source == nil {
 		return fmt.Errorf("%w: %d", ErrClusterRuntimeNotFound, cluster.ID)
 	}
+	comparisons = append(comparisons, compareRevision(s.runtimeKey(cluster.ID), source.kv.ModRevision))
 	if source.cluster.Name != cluster.Name {
-		listenerComparisons, referenced, err := s.listenerReferences(ctx, strings.TrimSpace(source.cluster.Name))
+		referenced, err := s.listenerReferences(ctx, strings.TrimSpace(source.cluster.Name))
 		if err != nil {
 			return err
 		}
 		if referenced {
 			return fmt.Errorf("%w: %q", ErrClusterReferenced, source.cluster.Name)
 		}
-		comparisons = append(comparisons, listenerComparisons...)
 	}
 	value, err := yaml.Marshal(cluster)
 	if err != nil {
@@ -485,15 +484,14 @@ func (s *ClusterDraftStore) DeleteRuntime(ctx context.Context, id int) error {
 	if !exists {
 		return fmt.Errorf("%w: %d", ErrClusterRuntimeNotFound, id)
 	}
-	listenerComparisons, referenced, err := s.listenerReferences(ctx, strings.TrimSpace(published.Name))
+	referenced, err := s.listenerReferences(ctx, strings.TrimSpace(published.Name))
 	if err != nil {
 		return err
 	}
 	if referenced {
 		return fmt.Errorf("%w: %q", ErrClusterReferenced, published.Name)
 	}
-	comparisons := append([]clientv3.Cmp{compareRevision(s.lifecycleKey(), generationRevision), compareRevision(s.runtimeKey(id), revision)}, listenerComparisons...)
-	response, err := s.kv.Txn(ctx).If(comparisons...).Then(
+	response, err := s.kv.Txn(ctx).If(compareRevision(s.lifecycleKey(), generationRevision), compareRevision(s.runtimeKey(id), revision)).Then(
 		clientv3.OpDelete(s.runtimeKey(id)),
 		clientv3.OpPut(s.lifecycleKey(), strconv.FormatInt(generation+1, 10)),
 	).Commit()
