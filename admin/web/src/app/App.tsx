@@ -18,6 +18,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import {
   Activity,
   BarChart3,
@@ -33,12 +34,14 @@ import {
   Settings2,
   ShieldCheck,
   SlidersHorizontal,
+  UserRound,
 } from 'lucide-react'
 import '../styles.css'
 import { Providers } from './providers'
 import { clusterApi } from '../services/cluster-api'
 import { listenerApi } from '../services/listener-api'
 import { profileApi } from '../services/profile-api'
+import { readSession } from '../services/session'
 import { routeBindingApi } from '../services/route-binding-api'
 import { ConfirmDialog } from '../components/ui/ConfirmDialog'
 import {
@@ -50,6 +53,7 @@ import {
   RateLimitPage,
   ResourcePage,
 } from '../features/config/ConfigPages'
+import { AccountPage } from '../features/profile/AccountPage'
 
 const nav = [
   ['Overview', LayoutDashboard],
@@ -68,12 +72,47 @@ const zhMap: Record<string, string> = {
   'Plugin groups': '插件组',
   'Rate limiting': '限流',
   'OPA policies': 'OPA 策略',
+  Account: '个人中心',
   Settings: '设置',
   'Docs & support': '文档与支持',
   'All systems operational': '系统运行正常',
   'New API route': '新建 API 路由',
 }
-type Section = (typeof nav)[number][0] | 'Settings'
+type Section = (typeof nav)[number][0] | 'Settings' | 'Account'
+
+const sectionPaths: Record<Section, string> = {
+  Overview: '/gateway/overview',
+  'API routes': '/gateway/api-routes',
+  Clusters: '/gateway/clusters',
+  Listeners: '/gateway/listeners',
+  'Plugin groups': '/gateway/plugin-groups',
+  'Rate limiting': '/gateway/rate-limits',
+  'OPA policies': '/gateway/opa-policies',
+  Settings: '/gateway/settings',
+  Account: '/gateway/account',
+}
+
+function routeNameForPath(pathname: string): string | undefined {
+  const match = /^\/gateway\/api-routes\/([^/]+)\/?$/.exec(pathname)
+  if (!match) return undefined
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return undefined
+  }
+}
+
+function sectionForPath(pathname: string): Section {
+  let path = pathname
+  while (path.length > 1 && path.endsWith('/')) {
+    path = path.slice(0, -1)
+  }
+  if (path === sectionPaths['API routes'] || routeNameForPath(path)) return 'API routes'
+  const entry = (Object.entries(sectionPaths) as [Section, string][]).find(
+    ([, sectionPath]) => sectionPath === path,
+  )
+  return entry?.[0] ?? 'Overview'
+}
 
 export function App() {
   return (
@@ -84,11 +123,31 @@ export function App() {
 }
 
 function AppContent() {
-  const [section, setSection] = useState<Section>('Overview')
+  const location = useLocation()
+  const navigate = useNavigate()
+  const routeName = routeNameForPath(location.pathname)
+  const section = sectionForPath(location.pathname)
   const [clusterDirty, setClusterDirty] = useState(false)
   const [pendingDestination, setPendingDestination] = useState<Section | 'logout' | null>(null)
+  const openSection = useCallback(
+    (nextSection: Section) => {
+      const path = sectionPaths[nextSection]
+      navigate(path, { replace: location.pathname === path })
+    },
+    [location.pathname, navigate],
+  )
+  const openRoute = useCallback(
+    (name: string | null) => {
+      const path = name
+        ? `${sectionPaths['API routes']}/${encodeURIComponent(name)}`
+        : sectionPaths['API routes']
+      navigate(path, { replace: location.pathname === path })
+    },
+    [location.pathname, navigate],
+  )
   const [dark, setDark] = useState(true)
   const [language, setLanguage] = useState<'zh' | 'en'>('zh')
+  const username = readSession()?.username || 'admin'
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => localStorage.getItem('pixiu_sidebar_collapsed') === '1',
   )
@@ -138,7 +197,7 @@ function AppContent() {
       return
     }
     if (destination === 'logout') void logout()
-    else setSection(destination)
+    else openSection(destination)
   }
   const sidebarToggleLabel = sidebarCollapsed
     ? language === 'zh'
@@ -152,32 +211,47 @@ function AppContent() {
     setSidebarCollapsed(next)
     setSidebarMotion(next ? 'collapsing' : 'expanding')
   }
-  const content = useMemo(
-    () =>
-      section === 'Overview' ? (
+  const content = useMemo(() => {
+    if (section === 'Overview') {
+      return (
         <Overview
           language={language}
           tx={tx}
           counts={counts}
           onRoutes={() => requestDestination('API routes')}
         />
-      ) : section === 'API routes' ? (
-        <ResourcePage locale={locale} onCountChange={updateResourceCount} />
-      ) : section === 'Clusters' ? (
-        <ClusterConfigPage locale={locale} onDirtyChange={setClusterDirty} />
-      ) : section === 'Listeners' ? (
-        <ListenerConfigPage locale={locale} />
-      ) : section === 'Plugin groups' ? (
-        <PluginGroupConfigPage locale={locale} />
-      ) : section === 'Rate limiting' ? (
-        <RateLimitPage locale={locale} />
-      ) : section === 'Settings' ? (
-        <BaseInfoPage locale={locale} />
-      ) : (
-        <OpaPage locale={locale} />
+      )
+    }
+
+    const sectionPages: Record<Exclude<Section, 'Overview'>, React.ReactNode> = {
+      'API routes': (
+        <ResourcePage
+          locale={locale}
+          routeName={routeName}
+          onRouteSelect={openRoute}
+          onCountChange={updateResourceCount}
+        />
       ),
-    [section, language, locale, counts, updateResourceCount, clusterDirty],
-  )
+      Clusters: <ClusterConfigPage locale={locale} onDirtyChange={setClusterDirty} />,
+      Listeners: <ListenerConfigPage locale={locale} />,
+      'Plugin groups': <PluginGroupConfigPage locale={locale} />,
+      'Rate limiting': <RateLimitPage locale={locale} />,
+      Settings: <BaseInfoPage locale={locale} />,
+      Account: <AccountPage language={language} />,
+      'OPA policies': <OpaPage locale={locale} />,
+    }
+    return sectionPages[section]
+  }, [
+    section,
+    language,
+    locale,
+    counts,
+    updateResourceCount,
+    routeName,
+    openRoute,
+    openSection,
+    clusterDirty,
+  ])
   return (
     <div
       className={`${dark ? 'app dark' : 'app'}${sidebarCollapsed ? ' sidebar-collapsed' : ''}${sidebarMotion !== 'idle' ? ` sidebar-${sidebarMotion}` : ''}`}
@@ -207,6 +281,15 @@ function AppContent() {
         </nav>
         <div className="sidebar-bottom">
           <button
+            className={section === 'Account' ? 'nav-item active' : 'nav-item'}
+            onClick={() => requestDestination('Account')}
+            title={sidebarCollapsed ? tx('Account') : undefined}
+            aria-label={tx('Account')}
+          >
+            <UserRound size={17} />
+            <span>{tx('Account')}</span>
+          </button>
+          <button
             className={section === 'Settings' ? 'nav-item active' : 'nav-item'}
             onClick={() => requestDestination('Settings')}
             title={sidebarCollapsed ? tx('Settings') : undefined}
@@ -235,9 +318,9 @@ function AppContent() {
             }
             aria-label={language === 'zh' ? '点击退出登录' : 'Click to log out'}
           >
-            <div className="avatar">A</div>
+            <div className="avatar">{username.charAt(0).toUpperCase()}</div>
             <div>
-              <b>admin</b>
+              <b>{username}</b>
               <span>{language === 'zh' ? '点击退出登录' : 'Click to log out'}</span>
             </div>
           </button>
@@ -281,7 +364,7 @@ function AppContent() {
             <button className="icon-btn" title="Support">
               <LifeBuoy size={17} />
             </button>
-            <div className="avatar small">A</div>
+            <div className="avatar small">{username.charAt(0).toUpperCase()}</div>
           </div>
         </header>
         <div className="content">{content}</div>
@@ -304,7 +387,7 @@ function AppContent() {
           setPendingDestination(null)
           setClusterDirty(false)
           if (destination === 'logout') void logout()
-          else if (destination) setSection(destination)
+          else if (destination) openSection(destination)
         }}
       />
     </div>
