@@ -7,7 +7,7 @@
 - Backend API Reference: [API.md](API.md) (Swagger UI: `http://127.0.0.1:8081/swagger/index.html`)
 - Frontend Development Guide: [web/README.md](web/README.md)
 - Developer Guides: [docs/developer/README.md](../docs/developer/README.md) (including [xds-operations.md](../docs/developer/xds-operations.md))
-- Reproducible HTTP -> Dubbo Sample: [apache/dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples/tree/main/admin)
+- Reproducible HTTP -> Dubbo Sample: pending in [apache/dubbo-go-pixiu-samples#190](https://github.com/apache/dubbo-go-pixiu-samples/pull/190) (`admin/http-to-dubbo`)
 
 ---
 
@@ -22,7 +22,7 @@ docker compose up -d
 docker compose ps
 ```
 
-To run the complete end-to-end HTTP -> Dubbo walkthrough (including a live Dubbo Provider, `dubboproxy`-enabled Pixiu gateway config, and one-click scripts), see [apache/dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples/tree/main/admin).
+A complete end-to-end HTTP -> Dubbo walkthrough (including a live Dubbo Provider, `dubboproxy`-enabled Pixiu gateway config, and one-click scripts) is tracked in [apache/dubbo-go-pixiu-samples#190](https://github.com/apache/dubbo-go-pixiu-samples/pull/190) (pending merge to `admin/http-to-dubbo`).
 
 | Service | Port | Purpose |
 | --- | ---: | --- |
@@ -57,7 +57,7 @@ npm ci
 npm run dev -- --host 0.0.0.0
 ```
 
-4. Alternatively, follow the end-to-end **Dubbo Provider + etcd + Admin + Pixiu** example in [apache/dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples/tree/main/admin).
+4. For a one-click **Dubbo Provider + etcd + Admin + Pixiu** walkthrough, see [apache/dubbo-go-pixiu-samples#190](https://github.com/apache/dubbo-go-pixiu-samples/pull/190) (pending merge to `admin/http-to-dubbo`).
 
 ---
 
@@ -83,7 +83,7 @@ Pixiu Admin manages routes through **`AdminRouteBinding`**, supporting structure
 2. Fill in the **Form** tab (matching [admin_route_binding.yaml](../pkg/config/schema/testdata/admin_route_binding.yaml)):
    - **Route name** (`metadata.name`): `user-get`
    - **Protocol / Path / Method**: `HTTP`, `/api/v1/users/:id`, `GET`
-   - **Backend target**: `Application=UserProvider`, `Interface=com.example.UserService`, `Method=GetUser`, `Group=stable`, `Version=1.0.0`, `Timeout=1s`
+   - **Backend target**: `Application=UserProvider`, `Interface=com.example.UserService`, `Method=GetUser`, `Group=stable`, `Version=1.0.0`, `Timeout=750ms`
    - **Parameter mapping**: click **+ Add parameter** and enter `from=uri.id`, `position=0`, `Dubbo type=java.lang.String`
 3. Click **Validate** to verify schema & semantic checks pass, then click **Save draft** (`Draft rev` updates in the header).
 
@@ -117,7 +117,7 @@ Returning to **API routes** lists `user-get` as **Published / Enabled**:
 
 ### 3.5 Verify Gateway Forwarding
 
-With the demo Dubbo Provider and Pixiu Gateway running (see [apache/dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples/tree/main/admin)), send a request through Pixiu:
+With a Dubbo Provider exposing `com.example.UserService#GetUser` and a `dubboproxy`-enabled Pixiu Gateway running (sample setup tracked in [apache/dubbo-go-pixiu-samples#190](https://github.com/apache/dubbo-go-pixiu-samples/pull/190)), send a request through Pixiu:
 
 ```bash
 curl -i http://127.0.0.1:8888/api/v1/users/42

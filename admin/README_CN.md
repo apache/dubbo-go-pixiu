@@ -7,7 +7,7 @@
 - 后端 API 参考：[API_CN.md](API_CN.md)（Swagger 地址：`http://127.0.0.1:8081/swagger/index.html`）
 - 前端开发说明：[web/README.md](web/README.md)
 - 开发者文档目录：[docs/developer/README.md](../docs/developer/README.md)（含 [xds-operations.md](../docs/developer/xds-operations.md)）
-- 一键可复现 HTTP -> Dubbo 示例：[apache/dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples/tree/main/admin)
+- 一键可复现 HTTP -> Dubbo 示例：待合入 [apache/dubbo-go-pixiu-samples#190](https://github.com/apache/dubbo-go-pixiu-samples/pull/190)（`admin/http-to-dubbo`）
 
 ---
 
@@ -22,7 +22,7 @@ docker compose up -d
 docker compose ps
 ```
 
-如需运行完整的 HTTP -> Dubbo 端到端示例（含 Dubbo Provider、`dubboproxy` 网关配置与一键脚本），请参考官方示例仓库 [apache/dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples/tree/main/admin)。
+完整的 HTTP -> Dubbo 端到端示例（含 Dubbo Provider、`dubboproxy` 网关配置与一键脚本）见待合入的 [apache/dubbo-go-pixiu-samples#190](https://github.com/apache/dubbo-go-pixiu-samples/pull/190)（目标路径 `admin/http-to-dubbo`）。
 
 | 服务 | 端口 | 用途 |
 | --- | ---: | --- |
@@ -57,7 +57,7 @@ npm ci
 npm run dev -- --host 0.0.0.0
 ```
 
-4. 如需一键启动 **Dubbo Provider + etcd + Admin + Pixiu** 验证完整链路，请参考 [apache/dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples/tree/main/admin) 中的 `admin/http-to-dubbo` 示例。
+4. 如需一键启动 **Dubbo Provider + etcd + Admin + Pixiu** 验证完整链路，可关注待合入的 [apache/dubbo-go-pixiu-samples#190](https://github.com/apache/dubbo-go-pixiu-samples/pull/190)（`admin/http-to-dubbo`）。
 
 ---
 
@@ -83,7 +83,7 @@ npm run dev -- --host 0.0.0.0
 2. 在 **表单** 标签页填写 HTTP 入口与 Dubbo 泛化调用目标（对应 [admin_route_binding.yaml](../pkg/config/schema/testdata/admin_route_binding.yaml) 示例结构）：
    - **路由名称**（`metadata.name`）：`user-get`
    - **入口协议 / 路径 / 请求方法**：`HTTP`、`/api/v1/users/:id`、`GET`
-   - **后端目标**：`Application=UserProvider`、`Interface=com.example.UserService`、`Method=GetUser`、`Group=stable`、`Version=1.0.0`、`Timeout=1s`
+   - **后端目标**：`Application=UserProvider`、`Interface=com.example.UserService`、`Method=GetUser`、`Group=stable`、`Version=1.0.0`、`Timeout=750ms`
    - **入站请求参数映射**：点击 **+ 添加参数**，填写 `from=uri.id`、`参数位置=0`、`Dubbo 类型=java.lang.String`
 3. 点击右上角 **校验**，确认服务端返回“配置校验通过，默认值已补齐”，然后点击 **保存草稿**（页面右上角显示 `草稿 rev` 版本号）。
 
@@ -117,7 +117,7 @@ npm run dev -- --host 0.0.0.0
 
 ### 3.5 验证网关真实转发
 
-确保示例 Dubbo Provider 与 Pixiu Gateway 已运行（见 [apache/dubbo-go-pixiu-samples](https://github.com/apache/dubbo-go-pixiu-samples/tree/main/admin)），执行 `curl` 测试请求转发：
+在运行暴露 `com.example.UserService#GetUser` 的 Dubbo Provider 与启用 `dubboproxy` 的 Pixiu Gateway 后（对应示例见待合入的 [apache/dubbo-go-pixiu-samples#190](https://github.com/apache/dubbo-go-pixiu-samples/pull/190)），执行 `curl` 测试请求转发：
 
 ```bash
 curl -i http://127.0.0.1:8888/api/v1/users/42
