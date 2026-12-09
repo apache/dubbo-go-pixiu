@@ -25,12 +25,19 @@ import (
 	"strconv"
 	"testing"
 	"time"
+)
 
+import (
 	"github.com/stretchr/testify/require"
-	clientv3 "go.etcd.io/etcd/client/v3"
-	"go.etcd.io/etcd/server/v3/embed"
-	"gopkg.in/yaml.v3"
 
+	clientv3 "go.etcd.io/etcd/client/v3"
+
+	"go.etcd.io/etcd/server/v3/embed"
+
+	"gopkg.in/yaml.v3"
+)
+
+import (
 	legacyconfig "github.com/apache/dubbo-go-pixiu/pkg/config"
 )
 
