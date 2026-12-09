@@ -22,6 +22,7 @@
 * [Filter](developer/filter.md)
 * [Log](developer/log.md)
 * [xDS Operations](developer/xds-operations.md)
+* [Admin Config Model](developer/admin-config-model.md)
 
 ## [AI Gateway](ai/README.md)
 * [MCP](ai/mcp/mcp.md)
