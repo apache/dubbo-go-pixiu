@@ -118,7 +118,7 @@ flowchart LR
 
 1. **API Route Data Plane (HTTP -> Dubbo)**:
    - Publishing an `AdminRouteBinding` atomically writes compiled `Resource` and `Method` keys to `<root>/resources/*`.
-   - Pixiu's `dgp.filter.http.apiconfig` watches `<root>` (etcd root must contain at least one key on startup; Admin creates `<root>/base` automatically) and updates `LocalMemoryAPIDiscoveryService` in place.
+   - Pixiu's `dgp.filter.http.apiconfig` watches `<root>` (etcd `<root>` must contain at least one key on startup; on a fresh etcd prefix, initialize `<root>/base` explicitly via `POST/PUT /config/api/base/`—for example, by saving base info in the Admin UI—before starting the gateway) and updates `LocalMemoryAPIDiscoveryService` in place.
    - Matched requests flow into `dgp.filter.http.dubboproxy`, which maps HTTP parameters via `mappingParams` and invokes the Dubbo provider discovered through the listener's configured registry.
 2. **xDS Control Plane (Listeners / Clusters)**:
    - `admin/core/xds.go` watches `<root>`, rebuilds and validates snapshots via `SnapshotPublisher`, and serves Delta ECDS on port `18000`. Failed candidate snapshots preserve the last-good version and report `degraded: true` on `GET /config/api/xds/status`.
