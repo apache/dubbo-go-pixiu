@@ -18,10 +18,17 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -579,4 +586,343 @@ func BenchmarkCooldown_EndpointInCooldown(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		executor.endpointInCooldown(endpoints[i%endpointCount])
 	}
+}
+
+func TestStrategyExecutePropagatesContextCancellationAndSkipsFallback(t *testing.T) {
+	clusterName := "llm-context-cancel"
+	ep1 := testLLMEndpoint("ep-1", 18101)
+	ep2 := testLLMEndpoint("ep-2", 18102)
+	clusterManager := server.CreateDefaultClusterManager(&model.Bootstrap{
+		StaticResources: model.StaticResources{
+			Clusters: []*model.ClusterConfig{{
+				Name:      clusterName,
+				LbStr:     model.LoadBalancerRoundRobin,
+				Endpoints: []*model.Endpoint{ep1, ep2},
+			}},
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	attempts := 0
+	var observedCtxErr error
+	f := &Filter{
+		client: http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				attempts++
+				cancel()
+				observedCtxErr = req.Context().Err()
+				return nil, req.Context().Err()
+			}),
+		},
+		scheme:    "http",
+		cooldowns: newCooldownStore(),
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://example.com/v1/chat/completions", http.NoBody)
+	if !assert.NoError(t, err) {
+		return
+	}
+	hc := &contexthttp.HttpContext{
+		Request: req,
+		Params:  map[string]any{},
+	}
+	executor := &RequestExecutor{
+		hc:             hc,
+		filter:         f,
+		clusterName:    clusterName,
+		clusterManager: clusterManager,
+		cooldowns:      f.cooldowns,
+	}
+
+	resp, err := (&Strategy{}).Execute(executor)
+	assert.Nil(t, resp)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.ErrorIs(t, observedCtxErr, context.Canceled)
+	assert.Equal(t, 1, attempts, "should not fallback after client context cancellation")
+	assert.False(t, executor.endpointInCooldown(ep1), "client cancellation must not mark healthy endpoint in cooldown")
+}
+
+func TestStrategyExecuteClonesHeadersAcrossFallback(t *testing.T) {
+	clusterName := "llm-clone-headers"
+	ep1 := testLLMEndpoint("ep-1", 18103)
+	ep1.LLMMeta.APIKey = "key-1"
+	ep2 := testLLMEndpoint("ep-2", 18104)
+	ep2.LLMMeta.APIKey = "key-2"
+	clusterManager := server.CreateDefaultClusterManager(&model.Bootstrap{
+		StaticResources: model.StaticResources{
+			Clusters: []*model.ClusterConfig{{
+				Name:      clusterName,
+				LbStr:     model.LoadBalancerRoundRobin,
+				Endpoints: []*model.Endpoint{ep1, ep2},
+			}},
+		},
+	})
+
+	var seenAuth []string
+	var seenCustom []string
+	f := &Filter{
+		client: http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				seenAuth = append(seenAuth, req.Header.Get("Authorization"))
+				seenCustom = append(seenCustom, req.Header.Get("X-Custom"))
+				if len(seenAuth) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusInternalServerError,
+						Status:     "500 Internal Server Error",
+						Body:       http.NoBody,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Body:       http.NoBody,
+				}, nil
+			}),
+		},
+		scheme:    "http",
+		cooldowns: newCooldownStore(),
+	}
+
+	req, err := http.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", http.NoBody)
+	if !assert.NoError(t, err) {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer client-token")
+	req.Header.Set("X-Custom", "keep-me")
+	hc := &contexthttp.HttpContext{
+		Request: req,
+		Params:  map[string]any{},
+	}
+
+	resp, err := (&Strategy{}).Execute(&RequestExecutor{
+		hc:             hc,
+		filter:         f,
+		clusterName:    clusterName,
+		clusterManager: clusterManager,
+		cooldowns:      f.cooldowns,
+	})
+	assert.NoError(t, err)
+	if assert.NotNil(t, resp) {
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	}
+	assert.Equal(t, []string{"Bearer key-1", "Bearer key-2"}, seenAuth)
+	assert.Equal(t, []string{"keep-me", "keep-me"}, seenCustom)
+	assert.Equal(t, "Bearer client-token", req.Header.Get("Authorization"), "original request Authorization header must not be mutated")
+	assert.Empty(t, req.Header.Get("User-Agent"), "original request User-Agent header must not be mutated")
+}
+
+func TestFilterFactoryApplyStreamingTimeouts(t *testing.T) {
+	t.Run("legacy timeout preserved when streaming timeouts unset", func(t *testing.T) {
+		factory := &FilterFactory{
+			cfg: &Config{
+				Scheme:  "http",
+				Timeout: 5 * time.Second,
+			},
+		}
+		assert.NoError(t, factory.Apply())
+		assert.Equal(t, 5*time.Second, factory.client.Timeout)
+		tr, ok := factory.client.Transport.(*http.Transport)
+		if assert.True(t, ok) {
+			assert.Zero(t, tr.ResponseHeaderTimeout)
+		}
+	})
+
+	t.Run("responseHeaderTimeout disables whole-request client timeout", func(t *testing.T) {
+		factory := &FilterFactory{
+			cfg: &Config{
+				Scheme:                "http",
+				Timeout:               5 * time.Second,
+				ResponseHeaderTimeout: 100 * time.Millisecond,
+			},
+		}
+		assert.NoError(t, factory.Apply())
+		assert.Zero(t, factory.client.Timeout)
+		tr, ok := factory.client.Transport.(*http.Transport)
+		if assert.True(t, ok) {
+			assert.Equal(t, 100*time.Millisecond, tr.ResponseHeaderTimeout)
+		}
+	})
+
+	t.Run("streamIdleTimeout disables whole-request client timeout", func(t *testing.T) {
+		factory := &FilterFactory{
+			cfg: &Config{
+				Scheme:            "http",
+				Timeout:           5 * time.Second,
+				StreamIdleTimeout: 200 * time.Millisecond,
+			},
+		}
+		assert.NoError(t, factory.Apply())
+		assert.Zero(t, factory.client.Timeout)
+	})
+}
+
+func TestStreamingTimeoutsEndToEnd(t *testing.T) {
+	executeAgainstServer := func(t *testing.T, srv *httptest.Server, cfg *Config) (*http.Response, error) {
+		t.Helper()
+		u, err := url.Parse(srv.URL)
+		if !assert.NoError(t, err) {
+			return nil, err
+		}
+		port, err := strconv.Atoi(u.Port())
+		if !assert.NoError(t, err) {
+			return nil, err
+		}
+		ep := testLLMEndpoint("ep-stream", port)
+		ep.LLMMeta.Fallback = false
+		clusterName := "llm-stream-e2e-" + t.Name()
+		clusterManager := server.CreateDefaultClusterManager(&model.Bootstrap{
+			StaticResources: model.StaticResources{
+				Clusters: []*model.ClusterConfig{{
+					Name:      clusterName,
+					LbStr:     model.LoadBalancerRoundRobin,
+					Endpoints: []*model.Endpoint{ep},
+				}},
+			},
+		})
+		factory := &FilterFactory{cfg: cfg, cooldowns: newCooldownStore()}
+		if !assert.NoError(t, factory.Apply()) {
+			return nil, errors.New("apply failed")
+		}
+		f := &Filter{
+			client:            factory.client,
+			scheme:            factory.cfg.Scheme,
+			streamIdleTimeout: factory.cfg.StreamIdleTimeout,
+			strategy:          &Strategy{},
+			clusterManager:    clusterManager,
+			cooldowns:         factory.cooldowns,
+		}
+		req, err := http.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", http.NoBody)
+		if !assert.NoError(t, err) {
+			return nil, err
+		}
+		hc := &contexthttp.HttpContext{Request: req, Params: map[string]any{}}
+		return f.strategy.Execute(&RequestExecutor{
+			hc:             hc,
+			filter:         f,
+			clusterName:    clusterName,
+			clusterManager: clusterManager,
+			cooldowns:      f.cooldowns,
+		})
+	}
+
+	t.Run("slow response header triggers ResponseHeaderTimeout", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(200 * time.Millisecond):
+				w.WriteHeader(http.StatusOK)
+			case <-r.Context().Done():
+			}
+		}))
+		defer srv.Close()
+
+		resp, err := executeAgainstServer(t, srv, &Config{
+			Scheme:                "http",
+			ResponseHeaderTimeout: 50 * time.Millisecond,
+			StreamIdleTimeout:     200 * time.Millisecond,
+		})
+		assert.Nil(t, resp)
+		var urlErr *url.Error
+		if assert.ErrorAs(t, err, &urlErr) {
+			assert.True(t, urlErr.Timeout())
+		}
+	})
+
+	t.Run("active stream longer than ResponseHeaderTimeout completes", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			for i := 0; i < 4; i++ {
+				_, _ = fmt.Fprintf(w, "data: chunk-%d\n\n", i)
+				if flusher != nil {
+					flusher.Flush()
+				}
+				time.Sleep(30 * time.Millisecond)
+			}
+		}))
+		defer srv.Close()
+
+		resp, err := executeAgainstServer(t, srv, &Config{
+			Scheme:                "http",
+			ResponseHeaderTimeout: 60 * time.Millisecond,
+			StreamIdleTimeout:     200 * time.Millisecond,
+		})
+		if !assert.NoError(t, err) || !assert.NotNil(t, resp) {
+			return
+		}
+		defer resp.Body.Close()
+		body, readErr := io.ReadAll(resp.Body)
+		assert.NoError(t, readErr)
+		assert.True(t, strings.Contains(string(body), "data: chunk-3"))
+	})
+
+	t.Run("stalled stream triggers StreamIdleTimeout", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			_, _ = fmt.Fprint(w, "data: first\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		resp, err := executeAgainstServer(t, srv, &Config{
+			Scheme:                "http",
+			ResponseHeaderTimeout: 200 * time.Millisecond,
+			StreamIdleTimeout:     60 * time.Millisecond,
+		})
+		if !assert.NoError(t, err) || !assert.NotNil(t, resp) {
+			return
+		}
+		defer resp.Body.Close()
+		_, readErr := io.ReadAll(resp.Body)
+		if assert.Error(t, readErr) {
+			assert.Contains(t, readErr.Error(), "stream idle timeout")
+		}
+	})
+}
+
+type countingReadCloser struct {
+	io.ReadCloser
+	closes atomic.Int32
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closes.Add(1)
+	return c.ReadCloser.Close()
+}
+
+func TestIdleTimeoutReadCloserConcurrentReadClose(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+
+	tracked := &countingReadCloser{ReadCloser: pr}
+	wrapped := newIdleTimeoutReadCloser(tracked, 200*time.Millisecond)
+
+	readErrCh := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 32)
+		_, err := wrapped.Read(buf)
+		readErrCh <- err
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = wrapped.Close()
+		}()
+	}
+	wg.Wait()
+
+	readErr := <-readErrCh
+	assert.Error(t, readErr)
+	assert.NotContains(t, readErr.Error(), "stream idle timeout")
+	assert.Equal(t, int32(1), tracked.closes.Load(), "underlying body must be closed at most once")
 }

@@ -20,6 +20,7 @@ package proxy
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -95,21 +96,24 @@ type (
 
 	// Filter is the processing entity for each request.
 	Filter struct {
-		client         http.Client
-		scheme         string
-		strategy       *Strategy
-		clusterManager *server.ClusterManager
-		cooldowns      *cooldownStore
+		client            http.Client
+		scheme            string
+		streamIdleTimeout time.Duration
+		strategy          *Strategy
+		clusterManager    *server.ClusterManager
+		cooldowns         *cooldownStore
 	}
 
 	// Config describes the top-level configuration for the filter.
 	// Note: Strategy-specific configurations are now defined on the endpoints.
 	Config struct {
-		Timeout             time.Duration `yaml:"timeout" json:"timeout,omitempty"`
-		MaxIdleConns        int           `yaml:"maxIdleConns" json:"maxIdleConns,omitempty"`
-		MaxIdleConnsPerHost int           `yaml:"maxIdleConnsPerHost" json:"maxIdleConnsPerHost,omitempty"`
-		MaxConnsPerHost     int           `yaml:"maxConnsPerHost" json:"maxConnsPerHost,omitempty"`
-		Scheme              string        `yaml:"scheme" json:"scheme,omitempty" default:"http"`
+		Timeout               time.Duration `yaml:"timeout" json:"timeout,omitempty"`
+		ResponseHeaderTimeout time.Duration `yaml:"responseHeaderTimeout" json:"responseHeaderTimeout,omitempty"`
+		StreamIdleTimeout     time.Duration `yaml:"streamIdleTimeout" json:"streamIdleTimeout,omitempty"`
+		MaxIdleConns          int           `yaml:"maxIdleConns" json:"maxIdleConns,omitempty"`
+		MaxIdleConnsPerHost   int           `yaml:"maxIdleConnsPerHost" json:"maxIdleConnsPerHost,omitempty"`
+		MaxConnsPerHost       int           `yaml:"maxConnsPerHost" json:"maxConnsPerHost,omitempty"`
+		Scheme                string        `yaml:"scheme" json:"scheme,omitempty" default:"http"`
 	}
 
 	RequestExecutor struct {
@@ -206,12 +210,17 @@ func (factory *FilterFactory) Apply() error {
 	factory.cfg.Scheme = scheme
 
 	cfg := factory.cfg
+	clientTimeout := cfg.Timeout
+	if cfg.ResponseHeaderTimeout > 0 || cfg.StreamIdleTimeout > 0 {
+		clientTimeout = 0
+	}
 	factory.client = http.Client{
-		Timeout: cfg.Timeout,
+		Timeout: clientTimeout,
 		Transport: &http.Transport{
-			MaxIdleConns:        cfg.MaxIdleConns,
-			MaxIdleConnsPerHost: cfg.MaxIdleConnsPerHost,
-			MaxConnsPerHost:     cfg.MaxConnsPerHost,
+			MaxIdleConns:          cfg.MaxIdleConns,
+			MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
+			MaxConnsPerHost:       cfg.MaxConnsPerHost,
+			ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
 		},
 	}
 	return nil
@@ -220,11 +229,12 @@ func (factory *FilterFactory) Apply() error {
 // PrepareFilterChain creates a new Filter instance for a request chain.
 func (factory *FilterFactory) PrepareFilterChain(_ *contexthttp.HttpContext, chain filter.FilterChain) error {
 	f := &Filter{
-		client:         factory.client,
-		scheme:         factory.cfg.Scheme,
-		strategy:       &Strategy{},
-		clusterManager: server.GetClusterManager(),
-		cooldowns:      factory.cooldowns,
+		client:            factory.client,
+		scheme:            factory.cfg.Scheme,
+		streamIdleTimeout: factory.cfg.StreamIdleTimeout,
+		strategy:          &Strategy{},
+		clusterManager:    server.GetClusterManager(),
+		cooldowns:         factory.cooldowns,
 	}
 	chain.AppendDecodeFilters(f)
 	return nil
@@ -321,16 +331,22 @@ func (f *Filter) assembleRequest(endpoint *model.Endpoint, r *http.Request) (*ht
 		RawQuery: r.URL.RawQuery,
 	}
 
-	req, err := http.NewRequest(r.Method, parsedURL.String(), r.Body)
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, parsedURL.String(), r.Body)
 	if err != nil {
 		return nil, err
 	}
-	// Copy headers from original request
-	req.Header = r.Header
+	// Clone headers from original request to avoid mutating them across retries/fallbacks
+	if r.Header != nil {
+		req.Header = r.Header.Clone()
+	} else {
+		req.Header = make(http.Header)
+	}
 
 	// replace the header value with the endpoint's api key
-	if apiKey := endpoint.LLMMeta.APIKey; apiKey != "" {
-		req.Header.Set(constant.HeaderValueAuthorization, fmt.Sprintf("%s %s", APIKeyPrefix, apiKey))
+	if endpoint.LLMMeta != nil {
+		if apiKey := endpoint.LLMMeta.APIKey; apiKey != "" {
+			req.Header.Set(constant.HeaderValueAuthorization, fmt.Sprintf("%s %s", APIKeyPrefix, apiKey))
+		}
 	}
 	req.Header.Set(constant.HeaderKeyUserAgent, fmt.Sprintf("%s %s", constant.Name, constant.Version))
 
@@ -359,6 +375,11 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 
 	// 2. The main fallback loop. It continues as long as we have a valid endpoint to try.
 	for endpoint != nil {
+		if ctxErr := executor.hc.Request.Context().Err(); ctxErr != nil {
+			problems = append(problems, ctxErr)
+			err = ctxErr
+			break
+		}
 		if executor.hc.Params == nil {
 			executor.hc.Params = make(map[string]any)
 		}
@@ -384,7 +405,14 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 		retryPolicy.Reset()
 
 		// 5. The retry loop for the current endpoint.
+		canceled := false
 		for retryPolicy.Attempt() {
+			if ctxErr := executor.hc.Request.Context().Err(); ctxErr != nil {
+				problems = append(problems, ctxErr)
+				err = ctxErr
+				canceled = true
+				break
+			}
 			var req *http.Request
 			req, err = executor.filter.assembleRequest(endpoint, executor.hc.Request)
 			if err != nil {
@@ -408,6 +436,9 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 				attempt.Success = false
 				attempt.ErrorType = "network_error"
 				attempts = append(attempts, attempt)
+				if errors.Is(err, context.Canceled) || executor.hc.Request.Context().Err() != nil {
+					canceled = true
+				}
 				break
 			}
 
@@ -416,6 +447,9 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 				attempt.Success = true
 				attempts = append(attempts, attempt)
 				executor.hc.Params[LLMUpstreamAttemptsKey] = attempts
+				if executor.filter.streamIdleTimeout > 0 && resp.Body != nil {
+					resp.Body = newIdleTimeoutReadCloser(resp.Body, executor.filter.streamIdleTimeout)
+				}
 				return resp, nil
 			}
 
@@ -426,6 +460,10 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 
 			logger.Debugf("[dubbo-go-pixiu] attempt failed for endpoint [%s: %v]. Error: %v, Status: %s trying to retry",
 				endpoint.ID, endpoint.Address.GetAddress(), err, resp.Status)
+		}
+
+		if canceled {
+			break
 		}
 
 		// 6. If we are here, all retries for the current endpoint are exhausted.
@@ -636,4 +674,80 @@ func getNextFallbackEndpoint(currentEndpoint *model.Endpoint, executor *RequestE
 	}
 
 	return nextEndpoint
+}
+
+type idleTimeoutReadCloser struct {
+	body    io.ReadCloser
+	timeout time.Duration
+
+	mu        sync.Mutex
+	timer     *time.Timer
+	closed    bool
+	timedOut  bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newIdleTimeoutReadCloser(body io.ReadCloser, timeout time.Duration) io.ReadCloser {
+	return &idleTimeoutReadCloser{
+		body:    body,
+		timeout: timeout,
+	}
+}
+
+func (r *idleTimeoutReadCloser) closeBody() error {
+	r.closeOnce.Do(func() {
+		r.closeErr = r.body.Close()
+	})
+	return r.closeErr
+}
+
+func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return r.body.Read(p)
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(r.timeout, func() {
+		r.mu.Lock()
+		if r.closed || r.timer != timer {
+			r.mu.Unlock()
+			return
+		}
+		r.timedOut = true
+		r.timer = nil
+		r.mu.Unlock()
+		_ = r.closeBody()
+	})
+	r.timer = timer
+	r.mu.Unlock()
+
+	n, err := r.body.Read(p)
+
+	r.mu.Lock()
+	if r.timer == timer {
+		r.timer = nil
+	}
+	timedOut := r.timedOut
+	closed := r.closed
+	r.mu.Unlock()
+	timer.Stop()
+
+	if err != nil && timedOut && !closed {
+		return n, fmt.Errorf("stream idle timeout after %s: %w", r.timeout, err)
+	}
+	return n, err
+}
+
+func (r *idleTimeoutReadCloser) Close() error {
+	r.mu.Lock()
+	r.closed = true
+	timer := r.timer
+	r.timer = nil
+	r.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+	return r.closeBody()
 }
