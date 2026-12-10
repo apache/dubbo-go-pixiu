@@ -4206,9 +4206,21 @@ td:first-child small {
   }
 }
 
+.filter-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sidebar,
-  main {
+  main,
+  .metric-link {
     transition: none !important;
+  }
+
+  .metric-link:hover {
+    transform: none !important;
   }
 }

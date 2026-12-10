@@ -578,8 +578,7 @@ export function RouteBindingEditor({
 
   const requestRollback = (historyRevision: string) => {
     if (mode !== 'edit' || dirty || yamlError || !schema) return
-    const selected = historyEntries.find((entry) => entry.revision === historyRevision)
-    if (!selected) return
+    if (!historyEntries.some((entry) => entry.revision === historyRevision)) return
     setPendingRollbackRev(historyRevision)
   }
 

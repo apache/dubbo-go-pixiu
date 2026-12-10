@@ -859,9 +859,8 @@ export function ClusterDiffView({
           </span>
         </div>
         <div className="route-diff-head-actions">
-          <div
-            className="filters"
-            role="group"
+          <fieldset
+            className="filters filter-fieldset"
             aria-label={pickText(locale, '差异视图', 'Diff view')}
           >
             <button
@@ -878,7 +877,7 @@ export function ClusterDiffView({
             >
               {pickText(locale, '字段对比', 'Fields')}
             </button>
-          </div>
+          </fieldset>
           <button
             type="button"
             className="secondary"

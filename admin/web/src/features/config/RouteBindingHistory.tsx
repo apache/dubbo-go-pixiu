@@ -81,28 +81,13 @@ type GitCommitRowProps = Omit<RouteBindingHistoryListProps, 'entries'> & {
   readonly isLast: boolean
 }
 
-function buildCommitMessage(
-  entry: RouteBindingHistoryEntry,
-  previous: RouteBindingHistoryEntry | undefined,
-  changes: RouteHistoryChange[],
-  isEnglish: boolean,
-): string {
+function formatEndpointLabel(entry: RouteBindingHistoryEntry): string {
   const method = entry.object?.spec.entry.method?.toUpperCase() || 'HTTP'
   const path = entry.object?.spec.entry.path || ''
-  const endpoint = path ? `${method} ${path}` : method
+  return path ? `${method} ${path}` : method
+}
 
-  if (!entry.object) return isEnglish ? 'Delete API route' : '删除路由'
-  if (!previous) {
-    return isEnglish ? `Initial publish ${endpoint}` : `首次发布 ${endpoint}`
-  }
-  if (!previous.object) {
-    return isEnglish ? `Republish after deletion (${endpoint})` : `删除后重新发布 ${endpoint}`
-  }
-  if (changes.length === 0) {
-    return isEnglish
-      ? `Republish identical config (same as rev ${previous.revision})`
-      : `重新发布（配置与 rev ${previous.revision} 一致）`
-  }
+function formatChangeListMessage(changes: RouteHistoryChange[], isEnglish: boolean): string {
   if (changes.length === 1) {
     const [single] = changes
     return isEnglish
@@ -118,6 +103,28 @@ function buildCommitMessage(
     suffix = isEnglish ? ` +${changes.length - 3}` : ` 等 ${changes.length} 项`
   }
   return isEnglish ? `Update ${fields}${suffix}` : `修改 ${fields}${suffix}`
+}
+
+function buildCommitMessage(
+  entry: RouteBindingHistoryEntry,
+  previous: RouteBindingHistoryEntry | undefined,
+  changes: RouteHistoryChange[],
+  isEnglish: boolean,
+): string {
+  if (!entry.object) return isEnglish ? 'Delete API route' : '删除路由'
+  const endpoint = formatEndpointLabel(entry)
+  if (!previous) {
+    return isEnglish ? `Initial publish ${endpoint}` : `首次发布 ${endpoint}`
+  }
+  if (!previous.object) {
+    return isEnglish ? `Republish after deletion (${endpoint})` : `删除后重新发布 ${endpoint}`
+  }
+  if (changes.length === 0) {
+    return isEnglish
+      ? `Republish identical config (same as rev ${previous.revision})`
+      : `重新发布（配置与 rev ${previous.revision} 一致）`
+  }
+  return formatChangeListMessage(changes, isEnglish)
 }
 
 function commitNodeClass(entry: RouteBindingHistoryEntry, isCurrentActive: boolean): string {
@@ -150,6 +157,88 @@ function historySnapshotLabel(
   return isEnglish ? 'Snapshot' : '发布快照'
 }
 
+function commitActionText(
+  busyRevision: string | null,
+  revision: string,
+  action: 'rollback' | 'restore',
+  isEnglish: boolean,
+): string {
+  if (busyRevision === revision) return isEnglish ? 'Restoring…' : '恢复中…'
+  return historyActionLabel(action, isEnglish)
+}
+
+function GitCommitDetailPanel({
+  isEnglish,
+  entry,
+  changes,
+  detailTab,
+  beforeYaml,
+  afterYaml,
+  diffFilename,
+  onSelectTab,
+}: Readonly<{
+  isEnglish: boolean
+  entry: RouteBindingHistoryEntry
+  changes: RouteHistoryChange[]
+  detailTab: CommitDetailTab
+  beforeYaml: string
+  afterYaml: string
+  diffFilename: string
+  onSelectTab: (tab: CommitDetailTab) => void
+}>) {
+  return (
+    <div className="git-commit-detail">
+      <div className="git-commit-detail-bar">
+        <fieldset
+          className="filters filter-fieldset"
+          aria-label={isEnglish ? 'Commit detail view' : '版本详情视图'}
+        >
+          <button
+            type="button"
+            className={`filter${detailTab === 'diff' ? ' active' : ''}`}
+            onClick={() => onSelectTab('diff')}
+          >
+            {isEnglish ? 'YAML Diff' : '变更 Diff'}
+          </button>
+          {entry.object && (
+            <button
+              type="button"
+              className={`filter${detailTab === 'snapshot' ? ' active' : ''}`}
+              onClick={() => onSelectTab('snapshot')}
+            >
+              {isEnglish ? 'Snapshot' : '完整快照'}
+            </button>
+          )}
+        </fieldset>
+        {changes.length > 0 && (
+          <div className="git-commit-field-chips">
+            {changes.map((change) => (
+              <span className="git-commit-chip" key={change.field}>
+                <strong>{change.field}</strong>
+                <code className="history-val before">{change.before}</code>
+                <span aria-hidden="true">→</span>
+                <code className="history-val after">{change.after}</code>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {detailTab === 'diff' ? (
+        <YamlDiffView
+          beforeYaml={beforeYaml}
+          afterYaml={afterYaml}
+          isEnglish={isEnglish}
+          filename={diffFilename}
+          compact
+        />
+      ) : (
+        <RouteBindingHistorySnapshot object={entry.object} isEnglish={isEnglish} />
+      )}
+    </div>
+  )
+}
+
 function GitCommitRow({
   isEnglish,
   entry,
@@ -167,8 +256,7 @@ function GitCommitRow({
   const [detailTab, setDetailTab] = useState<CommitDetailTab>('diff')
   const language = isEnglish ? 'en-US' : 'zh-CN'
   const isCurrentActive = isLatest && Boolean(entry.object) && action === 'rollback'
-  const loadingLabel = isEnglish ? 'Restoring…' : '恢复中…'
-  const actionLabel = historyActionLabel(action, isEnglish)
+  const actionText = commitActionText(busyRevision, entry.revision, action, isEnglish)
   const snapshotLabel = historySnapshotLabel(entry, previous, isCurrentActive, isEnglish)
   const changes = useMemo(
     () => routeHistoryChanges(entry, previous, isEnglish),
@@ -252,63 +340,23 @@ function GitCommitRow({
                 onClick={() => onAction(entry.revision)}
               >
                 <RotateCcw size={13} />
-                {busyRevision === entry.revision ? loadingLabel : actionLabel}
+                {actionText}
               </button>
             )}
           </div>
         </div>
 
         {expanded && (
-          <div className="git-commit-detail">
-            <div className="git-commit-detail-bar">
-              <div
-                className="filters"
-                role="group"
-                aria-label={isEnglish ? 'Commit detail view' : '版本详情视图'}
-              >
-                <button
-                  type="button"
-                  className={`filter${detailTab === 'diff' ? ' active' : ''}`}
-                  onClick={() => setDetailTab('diff')}
-                >
-                  {isEnglish ? 'YAML Diff' : '变更 Diff'}
-                </button>
-                {entry.object && (
-                  <button
-                    type="button"
-                    className={`filter${detailTab === 'snapshot' ? ' active' : ''}`}
-                    onClick={() => setDetailTab('snapshot')}
-                  >
-                    {isEnglish ? 'Snapshot' : '完整快照'}
-                  </button>
-                )}
-              </div>
-              {changes.length > 0 && (
-                <div className="git-commit-field-chips">
-                  {changes.map((change) => (
-                    <span className="git-commit-chip" key={change.field}>
-                      <strong>{change.field}</strong>
-                      <code className="history-val before">{change.before}</code>
-                      <span aria-hidden="true">→</span>
-                      <code className="history-val after">{change.after}</code>
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {detailTab === 'diff' ? (
-              <YamlDiffView
-                beforeYaml={beforeYaml}
-                afterYaml={afterYaml}
-                isEnglish={isEnglish}
-                filename={diffFilename}
-                compact
-              />
-            ) : (
-              <RouteBindingHistorySnapshot object={entry.object} isEnglish={isEnglish} />
-            )}
-          </div>
+          <GitCommitDetailPanel
+            isEnglish={isEnglish}
+            entry={entry}
+            changes={changes}
+            detailTab={detailTab}
+            beforeYaml={beforeYaml}
+            afterYaml={afterYaml}
+            diffFilename={diffFilename}
+            onSelectTab={setDetailTab}
+          />
         )}
       </article>
     </div>

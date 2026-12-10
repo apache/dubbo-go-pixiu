@@ -47,6 +47,109 @@ function snapshotBadgeLabel(
   return isEnglish ? 'Snapshot' : '发布快照'
 }
 
+function ClusterCommitDetailPanel({
+  isEnglish,
+  detailTab,
+  changes,
+  beforeYaml,
+  afterYaml,
+  diffFilename,
+  onSelectTab,
+}: Readonly<{
+  isEnglish: boolean
+  detailTab: CommitDetailTab
+  changes: ReturnType<typeof clusterHistoryChanges>
+  beforeYaml: string
+  afterYaml: string
+  diffFilename: string
+  onSelectTab: (tab: CommitDetailTab) => void
+}>) {
+  return (
+    <div className="git-commit-detail">
+      <div className="git-commit-detail-bar">
+        <fieldset
+          className="filters filter-fieldset"
+          aria-label={isEnglish ? 'Commit detail view' : '版本详情视图'}
+        >
+          <button
+            type="button"
+            className={`filter${detailTab === 'diff' ? ' active' : ''}`}
+            onClick={() => onSelectTab('diff')}
+          >
+            {isEnglish ? 'YAML Diff' : '变更 Diff'}
+          </button>
+          <button
+            type="button"
+            className={`filter${detailTab === 'snapshot' ? ' active' : ''}`}
+            onClick={() => onSelectTab('snapshot')}
+          >
+            {isEnglish ? 'Snapshot' : '完整快照'}
+          </button>
+        </fieldset>
+        {changes.length > 0 && (
+          <div className="git-commit-field-chips">
+            {changes.map((change) => (
+              <span className="git-commit-chip" key={change.field}>
+                <strong>{change.field}</strong>
+                <code className="history-val before">{change.before}</code>
+                <span aria-hidden="true">→</span>
+                <code className="history-val after">{change.after}</code>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {detailTab === 'diff' ? (
+        <YamlDiffView
+          beforeYaml={beforeYaml}
+          afterYaml={afterYaml}
+          isEnglish={isEnglish}
+          filename={diffFilename}
+          compact
+        />
+      ) : (
+        <div className="git-commit-snapshot">
+          <pre className="route-preview-code">{afterYaml}</pre>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ClusterCommitAction({
+  isCurrentLive,
+  isEnglish,
+  canRollback,
+  busy,
+  onRollback,
+}: Readonly<{
+  isCurrentLive: boolean
+  isEnglish: boolean
+  canRollback: boolean
+  busy: boolean
+  onRollback: () => void
+}>) {
+  if (isCurrentLive) {
+    return (
+      <span className="route-history-current-note">
+        {isEnglish ? 'Current live' : '当前运行版本'}
+      </span>
+    )
+  }
+  return (
+    <button
+      type="button"
+      className="secondary git-rollback-btn"
+      disabled={!canRollback || busy}
+      onClick={onRollback}
+    >
+      <RotateCcw size={13} aria-hidden="true" />
+      {isEnglish ? 'Restore and publish' : '恢复并发布'}
+    </button>
+  )
+}
+
 function ClusterCommitRow({
   locale,
   entry,
@@ -136,75 +239,26 @@ function ClusterCommitRow({
           </button>
 
           <div className="git-commit-row-actions">
-            {isCurrentLive ? (
-              <span className="route-history-current-note">
-                {isEnglish ? 'Current live' : '当前运行版本'}
-              </span>
-            ) : (
-              <button
-                type="button"
-                className="secondary git-rollback-btn"
-                disabled={!canRollback || busy}
-                onClick={() => onRollback(entry.revision)}
-              >
-                <RotateCcw size={13} aria-hidden="true" />
-                {isEnglish ? 'Restore and publish' : '恢复并发布'}
-              </button>
-            )}
+            <ClusterCommitAction
+              isCurrentLive={isCurrentLive}
+              isEnglish={isEnglish}
+              canRollback={canRollback}
+              busy={busy}
+              onRollback={() => onRollback(entry.revision)}
+            />
           </div>
         </div>
 
         {expanded && (
-          <div className="git-commit-detail">
-            <div className="git-commit-detail-bar">
-              <div
-                className="filters"
-                role="group"
-                aria-label={isEnglish ? 'Commit detail view' : '版本详情视图'}
-              >
-                <button
-                  type="button"
-                  className={`filter${detailTab === 'diff' ? ' active' : ''}`}
-                  onClick={() => setDetailTab('diff')}
-                >
-                  {isEnglish ? 'YAML Diff' : '变更 Diff'}
-                </button>
-                <button
-                  type="button"
-                  className={`filter${detailTab === 'snapshot' ? ' active' : ''}`}
-                  onClick={() => setDetailTab('snapshot')}
-                >
-                  {isEnglish ? 'Snapshot' : '完整快照'}
-                </button>
-              </div>
-              {changes.length > 0 && (
-                <div className="git-commit-field-chips">
-                  {changes.map((change) => (
-                    <span className="git-commit-chip" key={change.field}>
-                      <strong>{change.field}</strong>
-                      <code className="history-val before">{change.before}</code>
-                      <span aria-hidden="true">→</span>
-                      <code className="history-val after">{change.after}</code>
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {detailTab === 'diff' ? (
-              <YamlDiffView
-                beforeYaml={beforeYaml}
-                afterYaml={afterYaml}
-                isEnglish={isEnglish}
-                filename={diffFilename}
-                compact
-              />
-            ) : (
-              <div className="git-commit-snapshot">
-                <pre className="route-preview-code">{afterYaml}</pre>
-              </div>
-            )}
-          </div>
+          <ClusterCommitDetailPanel
+            isEnglish={isEnglish}
+            detailTab={detailTab}
+            changes={changes}
+            beforeYaml={beforeYaml}
+            afterYaml={afterYaml}
+            diffFilename={diffFilename}
+            onSelectTab={setDetailTab}
+          />
         )}
       </article>
     </div>

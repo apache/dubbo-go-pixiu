@@ -73,7 +73,7 @@ export type PathSegment = {
 
 export function splitPathSegments(path: string): PathSegment[] {
   if (!path || path === '-') return [{ text: path || '—', isParam: false }]
-  return path.split(/(:[A-Za-z0-9_]+|\{[A-Za-z0-9_]+\})/).reduce<PathSegment[]>((acc, part) => {
+  return path.split(/(:\w+|\{\w+\})/).reduce<PathSegment[]>((acc, part) => {
     if (!part) return acc
     const isParam =
       (part.startsWith(':') && part.length > 1) || (part.startsWith('{') && part.endsWith('}'))
@@ -99,21 +99,25 @@ const diffFieldLabels: Record<string, readonly [string, string]> = {
   'spec.enabled': ['启停状态', 'Route status'],
 }
 
+const paramSubfieldLabels: Record<string, readonly [string, string]> = {
+  from: ['HTTP 来源', 'Source'],
+  to: ['参数位置', 'Index'],
+  type: ['Dubbo 类型', 'Type'],
+}
+
 export function describeRouteDiffPath(path: string, isEnglish: boolean): string {
   const exact = diffFieldLabels[path]
   if (exact) return isEnglish ? exact[1] : exact[0]
 
   const paramMatch = /^spec\.invocation\.parameters\[(\d+)\](?:\.(.+))?$/.exec(path)
-  if (paramMatch) {
-    const idx = Number(paramMatch[1]) + 1
-    const field = paramMatch[2]
-    if (field === 'from') return isEnglish ? `Param #${idx} · Source` : `参数 #${idx} · HTTP 来源`
-    if (field === 'to') return isEnglish ? `Param #${idx} · Index` : `参数 #${idx} · 参数位置`
-    if (field === 'type') return isEnglish ? `Param #${idx} · Type` : `参数 #${idx} · Dubbo 类型`
-    return isEnglish ? `Param #${idx}` : `参数映射 #${idx}`
-  }
+  if (!paramMatch) return path
 
-  return path
+  const idx = Number(paramMatch[1]) + 1
+  const sub = paramMatch[2] ? paramSubfieldLabels[paramMatch[2]] : undefined
+  if (sub) {
+    return isEnglish ? `Param #${idx} · ${sub[1]}` : `参数 #${idx} · ${sub[0]}`
+  }
+  return isEnglish ? `Param #${idx}` : `参数映射 #${idx}`
 }
 
 export type DiffChangeKind = 'added' | 'removed' | 'modified'

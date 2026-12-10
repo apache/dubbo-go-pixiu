@@ -116,7 +116,11 @@ function listenerPortSummary(listeners: JsonObject[], locale: Locale): string {
     .map((item) => {
       const address = asJsonObject(item.address)
       const socket = asJsonObject(address['socket-address'] ?? address.socket_address)
-      return socket.port ? `:${socket.port}` : ''
+      const port = socket.port
+      if (typeof port === 'number' || typeof port === 'string') {
+        return port ? `:${port}` : ''
+      }
+      return ''
     })
     .filter(Boolean)
   if (ports.length === 0) return pickText(locale, '实时配置数量', 'Live config count')

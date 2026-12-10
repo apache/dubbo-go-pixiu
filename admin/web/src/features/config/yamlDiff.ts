@@ -27,7 +27,7 @@ export type YamlDiffLine = {
 }
 
 export type YamlDiffChunk =
-  | { readonly kind: 'lines'; readonly lines: YamlDiffLine[] }
+  | { readonly kind: 'lines'; readonly id: string; readonly lines: YamlDiffLine[] }
   | { readonly kind: 'folded'; readonly id: string; readonly lines: YamlDiffLine[] }
 
 export type YamlDiffResult = {
@@ -110,16 +110,12 @@ function traceDiffLines(before: string[], after: string[]): YamlDiffLine[] {
   return result
 }
 
-function foldContextLines(lines: YamlDiffLine[], contextRadius: number): YamlDiffChunk[] {
-  if (lines.length === 0) return []
+function buildVisibilityMask(lines: YamlDiffLine[], contextRadius: number): boolean[] | null {
   const changedIndexes: number[] = []
   for (let i = 0; i < lines.length; i += 1) {
     if (lines[i].type !== 'context') changedIndexes.push(i)
   }
-
-  if (changedIndexes.length === 0) {
-    return [{ kind: 'lines', lines }]
-  }
+  if (changedIndexes.length === 0) return null
 
   const visible = new Array<boolean>(lines.length).fill(false)
   for (const idx of changedIndexes) {
@@ -129,8 +125,34 @@ function foldContextLines(lines: YamlDiffLine[], contextRadius: number): YamlDif
       visible[k] = true
     }
   }
+  return visible
+}
 
-  const chunks: YamlDiffChunk[] = []
+function appendVisibleLines(
+  chunks: Array<
+    | { kind: 'lines'; id: string; lines: YamlDiffLine[] }
+    | { kind: 'folded'; id: string; lines: YamlDiffLine[] }
+  >,
+  slice: YamlDiffLine[],
+  startOffset: number,
+) {
+  const prev = chunks[chunks.length - 1]
+  if (prev?.kind === 'lines') {
+    prev.lines.push(...slice)
+    return
+  }
+  chunks.push({ kind: 'lines', id: `lines-${startOffset}`, lines: [...slice] })
+}
+
+function foldContextLines(lines: YamlDiffLine[], contextRadius: number): YamlDiffChunk[] {
+  if (lines.length === 0) return []
+  const visible = buildVisibilityMask(lines, contextRadius)
+  if (!visible) return [{ kind: 'lines', id: 'lines-0', lines }]
+
+  const chunks: Array<
+    | { kind: 'lines'; id: string; lines: YamlDiffLine[] }
+    | { kind: 'folded'; id: string; lines: YamlDiffLine[] }
+  > = []
   let cursor = 0
   let foldCounter = 0
 
@@ -142,12 +164,7 @@ function foldContextLines(lines: YamlDiffLine[], contextRadius: number): YamlDif
     }
     const slice = lines.slice(cursor, next)
     if (isVisible || slice.length <= 2) {
-      const prev = chunks[chunks.length - 1]
-      if (prev && prev.kind === 'lines') {
-        prev.lines.push(...slice)
-      } else {
-        chunks.push({ kind: 'lines', lines: [...slice] })
-      }
+      appendVisibleLines(chunks, slice, cursor)
     } else {
       foldCounter += 1
       chunks.push({ kind: 'folded', id: `fold-${foldCounter}-${cursor}`, lines: slice })

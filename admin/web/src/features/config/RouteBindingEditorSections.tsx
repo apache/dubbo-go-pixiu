@@ -1103,16 +1103,19 @@ function RouteDiffSummary({
 
 type DiffViewMode = 'yaml' | 'fields'
 
-function RouteDiffContent({
+function RouteDiffEmptyState({
   isEnglish,
-  diffData,
-  viewMode,
   needsSave,
   busy,
+  hasDiffData,
   onSaveAndDiff,
-}: Pick<DiffViewProps, 'isEnglish' | 'diffData' | 'needsSave' | 'busy' | 'onSaveAndDiff'> & {
-  readonly viewMode: DiffViewMode
-}) {
+}: Readonly<{
+  isEnglish: boolean
+  needsSave: boolean
+  busy: BusyAction
+  hasDiffData: boolean
+  onSaveAndDiff: () => void
+}>) {
   if (needsSave) {
     return (
       <div className="route-diff-empty">
@@ -1134,29 +1137,53 @@ function RouteDiffContent({
       </div>
     )
   }
-  if (!diffData) {
-    return busy === 'diff' ? (
-      <div className="route-diff-empty">
-        <div className="loading-skeleton" style={{ width: '100%', margin: 0 }} />
-      </div>
-    ) : (
+  if (!hasDiffData) {
+    if (busy === 'diff') {
+      return (
+        <div className="route-diff-empty">
+          <div className="loading-skeleton" style={{ width: '100%', margin: 0 }} />
+        </div>
+      )
+    }
+    return (
       <div className="route-diff-empty">
         <GitCompareArrows size={22} />
         <b>{isEnglish ? 'Diff is not loaded' : '尚未加载 Diff'}</b>
       </div>
     )
   }
-  if (diffData.changes.length === 0) {
+  return (
+    <div className="route-diff-empty">
+      <CheckCircle2 size={22} />
+      <b>{isEnglish ? 'No unpublished changes' : '当前路由没有未发布改动'}</b>
+      <span>
+        {isEnglish
+          ? 'The draft and published versions are identical.'
+          : '草稿版本与已发布版本内容一致。'}
+      </span>
+    </div>
+  )
+}
+
+function RouteDiffContent({
+  isEnglish,
+  diffData,
+  viewMode,
+  needsSave,
+  busy,
+  onSaveAndDiff,
+}: Pick<DiffViewProps, 'isEnglish' | 'diffData' | 'needsSave' | 'busy' | 'onSaveAndDiff'> & {
+  readonly viewMode: DiffViewMode
+}) {
+  if (needsSave || !diffData || diffData.changes.length === 0) {
     return (
-      <div className="route-diff-empty">
-        <CheckCircle2 size={22} />
-        <b>{isEnglish ? 'No unpublished changes' : '当前路由没有未发布改动'}</b>
-        <span>
-          {isEnglish
-            ? 'The draft and published versions are identical.'
-            : '草稿版本与已发布版本内容一致。'}
-        </span>
-      </div>
+      <RouteDiffEmptyState
+        isEnglish={isEnglish}
+        needsSave={needsSave}
+        busy={busy}
+        hasDiffData={Boolean(diffData)}
+        onSaveAndDiff={onSaveAndDiff}
+      />
     )
   }
 
@@ -1202,9 +1229,8 @@ function RouteDiffView({
           </span>
         </div>
         <div className="route-diff-head-actions">
-          <div
-            className="filters"
-            role="group"
+          <fieldset
+            className="filters filter-fieldset"
             aria-label={isEnglish ? 'Diff view mode' : 'Diff 视图模式'}
           >
             <button
@@ -1221,7 +1247,7 @@ function RouteDiffView({
             >
               {isEnglish ? 'Fields' : '字段对比'}
             </button>
-          </div>
+          </fieldset>
           <button
             className="secondary"
             type="button"

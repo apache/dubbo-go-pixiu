@@ -38,10 +38,10 @@ function lineMarker(type: YamlDiffLineType): string {
 function YamlDiffRows({ lines }: { readonly lines: YamlDiffLine[] }) {
   return (
     <>
-      {lines.map((line, index) => (
+      {lines.map((line) => (
         <div
           className={`git-diff-line is-${line.type}`}
-          key={`${line.type}-${line.oldLine ?? 'n'}-${line.newLine ?? 'n'}-${index}`}
+          key={`${line.type}-${line.oldLine ?? 'n'}-${line.newLine ?? 'n'}`}
         >
           <span className="git-diff-ln">{line.oldLine ?? ''}</span>
           <span className="git-diff-ln">{line.newLine ?? ''}</span>
@@ -102,9 +102,9 @@ export function YamlDiffView({
         {showAllContext ? (
           <YamlDiffRows lines={diff.lines} />
         ) : (
-          diff.chunks.map((chunk, idx) => {
+          diff.chunks.map((chunk) => {
             if (chunk.kind === 'lines') {
-              return <YamlDiffRows key={`lines-${idx}`} lines={chunk.lines} />
+              return <YamlDiffRows key={chunk.id} lines={chunk.lines} />
             }
             if (expandedFolds[chunk.id]) {
               return <YamlDiffRows key={chunk.id} lines={chunk.lines} />
