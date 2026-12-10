@@ -25,11 +25,27 @@ export const messages = { 'zh-CN': zhCN, 'en-US': enUS }
 export const translate = (locale: Locale, key: keyof typeof zhCN) => messages[locale][key]
 
 const textMessages: Record<Locale, Record<string, string>> = {
-  'zh-CN': {},
+  'zh-CN': {
+    Overview: '总览',
+    'API routes': 'API 路由',
+    Clusters: '集群',
+    Listeners: '监听器',
+    'Plugin groups': '插件组',
+    'Rate limiting': '限流',
+    'OPA policies': 'OPA 策略',
+    Account: '个人中心',
+    Settings: '基础配置',
+    'P95 latency': 'P95 延迟',
+  },
   'en-US': {
+    总览: 'Overview',
     集群: 'Clusters',
     监听器: 'Listeners',
     插件组: 'Plugin groups',
+    限流: 'Rate limiting',
+    'OPA 策略': 'OPA policies',
+    基础配置: 'Base configuration',
+    个人中心: 'Account',
     'API 路由': 'API routes',
     已发布: 'Published',
     草稿: 'Draft',
@@ -45,6 +61,8 @@ const textMessages: Record<Locale, Record<string, string>> = {
     取消: 'Cancel',
     '保存中…': 'Saving…',
     保存: 'Save',
+    校验: 'Validate',
+    '刷新 Diff': 'Refresh Diff',
     重试: 'Retry',
     未配置端点: 'Endpoint not configured',
     未配置监听地址: 'Listener address not configured',
@@ -60,7 +78,15 @@ const textMessages: Record<Locale, Record<string, string>> = {
     加载失败: 'Failed to load',
     加载详情失败: 'Failed to load details',
     保存失败: 'Failed to save',
+    保存草稿失败: 'Failed to save draft',
+    配置校验失败: 'Validation failed',
+    '发布失败，请刷新后重试': 'Failed to publish. Refresh and try again.',
+    '加载 Diff 失败': 'Failed to load diff',
+    生成预览失败: 'Failed to generate preview',
+    请输入路由名称: 'Enter a route name',
+    请先补充必填字段: 'Please complete the required fields',
     删除失败: 'Failed to delete',
+    '删除中…': 'Deleting…',
     全部: 'All',
     已连接: 'Connected',
     待配置: 'Draft',
@@ -74,11 +100,14 @@ const textMessages: Record<Locale, Record<string, string>> = {
     类型: 'Type',
     协议: 'Protocol',
     服务端点: 'Service endpoint',
-    路由: 'Routes',
+    路由: 'Route',
     插件: 'Plugins',
     执行配置: 'Execution config',
+    状态: 'Status',
+    请求数: 'Requests',
+    更新时间: 'Updated',
     操作: 'Actions',
-    请求方法: 'Request method',
+    请求方法: 'Method',
     后端目标: 'Backend target',
     没有匹配的: 'No matching ',
     没有匹配的路由: 'No matching routes',
@@ -98,9 +127,19 @@ const textMessages: Record<Locale, Record<string, string>> = {
     加载方法失败: 'Failed to load methods',
     加载方法详情失败: 'Failed to load method details',
     保存方法失败: 'Failed to save method',
+    '配置已保存。': 'Configuration saved.',
+    '配置已删除。': 'Configuration deleted.',
+    '路由已删除。': 'API route deleted.',
+    '路由已恢复。': 'API route restored.',
+    加载路由历史失败: 'Failed to load route history',
+    回滚路由失败: 'Failed to roll back route',
   },
 }
 
 export function translateText(locale: Locale, value: string) {
   return textMessages[locale][value] ?? value
+}
+
+export function pickText(locale: Locale, zh: string, en: string) {
+  return locale === 'en-US' ? en : zh
 }

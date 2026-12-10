@@ -297,11 +297,7 @@ export function RouteEditorHeader({
           aria-label={isEnglish ? 'Route revisions' : '路由版本'}
         >
           {canCopyLink && (
-            <button
-              className="secondary route-copy-link"
-              type="button"
-              onClick={copyLink}
-            >
+            <button className="secondary route-copy-link" type="button" onClick={copyLink}>
               {copyState === 'copied' ? <Check size={13} /> : <Copy size={13} />}
               <span role="status" aria-live="polite">
                 {copyStateLabel(copyState, isEnglish)}
@@ -319,7 +315,6 @@ export function RouteEditorHeader({
 
       <div className="route-editor-titlebar">
         <div>
-          <p className="eyebrow">API ROUTE</p>
           <h1>{routeLabel}</h1>
           <div className="route-editor-summary">
             <span className={`method ${entry.method.toLowerCase()}`}>{entry.method || 'GET'}</span>
@@ -588,20 +583,40 @@ function RouteTargetCard({ isEnglish, target, issueMessage, onChange }: TargetCa
   }> = [
     {
       key: 'application',
-      label: 'Application',
+      label: isEnglish ? 'Application' : '应用名（Application）',
       placeholder: 'UserProvider',
       issuePath: 'spec.serviceSelection.application',
     },
     {
       key: 'interface',
-      label: 'Interface',
+      label: isEnglish ? 'Interface' : 'Dubbo 接口（Interface）',
       placeholder: 'com.example.user.UserService',
       issuePath: 'spec.serviceSelection.interface',
     },
-    { key: 'method', label: 'Method', placeholder: 'GetUser', issuePath: 'spec.invocation.method' },
-    { key: 'group', label: 'Group', placeholder: 'stable', issuePath: '' },
-    { key: 'version', label: 'Version', placeholder: '1.0.0', issuePath: '' },
-    { key: 'timeout', label: 'Timeout', placeholder: '1s', issuePath: 'spec.invocation.timeout' },
+    {
+      key: 'method',
+      label: isEnglish ? 'Method' : '方法名（Method）',
+      placeholder: 'GetUser',
+      issuePath: 'spec.invocation.method',
+    },
+    {
+      key: 'group',
+      label: isEnglish ? 'Group' : '分组（Group）',
+      placeholder: 'stable',
+      issuePath: '',
+    },
+    {
+      key: 'version',
+      label: isEnglish ? 'Version' : '版本（Version）',
+      placeholder: '1.0.0',
+      issuePath: '',
+    },
+    {
+      key: 'timeout',
+      label: isEnglish ? 'Timeout' : '超时时间（Timeout）',
+      placeholder: '1s',
+      issuePath: 'spec.invocation.timeout',
+    },
   ]
   return (
     <section className="panel route-editor-card">
@@ -984,7 +999,7 @@ function RouteHistoryView({
       </div>
       {historyContent}
       {!canRollback && (
-        <small>
+        <small className="route-history-hint">
           {isEnglish
             ? 'Save or discard current edits before rollback.'
             : '请先保存或放弃当前编辑，再执行回滚。'}
@@ -1033,8 +1048,8 @@ function RoutePreviewBody({
       <b>{isEnglish ? 'Preview is not generated' : '还没有生成预览'}</b>
       <span>
         {isEnglish
-          ? 'Generate a preview to inspect the legacy runtime configuration.'
-          : '生成预览后查看将写入运行时的 legacy 配置。'}
+          ? 'Generate a preview to inspect the compiled gateway runtime configuration.'
+          : '生成预览后查看编译后的网关运行时配置（只读）。'}
       </span>
     </div>
   )

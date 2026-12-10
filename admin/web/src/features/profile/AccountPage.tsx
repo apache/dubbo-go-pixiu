@@ -16,6 +16,8 @@
  */
 
 import React, { useEffect, useState } from 'react'
+import { PageHeader, useToast } from '../../components/ui'
+import type { Locale } from '../../i18n'
 import { profileApi, type UserInfo } from '../../services/profile-api'
 
 type Language = 'zh' | 'en'
@@ -133,22 +135,17 @@ const accountCopy: Record<Language, AccountCopy> = {
   },
 }
 
-type AccountPageProps = Readonly<{ language: Language }>
+type AccountPageProps = Readonly<{ locale: Locale }>
 
-export function AccountPage({ language }: AccountPageProps) {
+export function AccountPage({ locale }: AccountPageProps) {
+  const language: Language = locale === 'en-US' ? 'en' : 'zh'
   const copy = accountCopy[language]
   const { user, loadError, loading } = useAccountSession(language)
   const gridClassName = user?.role === 1 ? 'account-grid account-grid-admin' : 'account-grid'
 
   return (
     <div className="account-page">
-      <div className="page-head">
-        <div>
-          <p className="eyebrow">{copy.eyebrow}</p>
-          <h1>{copy.title}</h1>
-          <p className="muted">{copy.description}</p>
-        </div>
-      </div>
+      <PageHeader title={copy.title} description={copy.description} />
 
       <div className={gridClassName}>
         <div className="account-column account-overview-column">
@@ -228,6 +225,7 @@ function AccountInfoCard({ copy, user, loadError, loading }: AccountInfoCardProp
 type AccountFormProps = Readonly<{ copy: AccountCopy }>
 
 function RegistrationForm({ copy }: AccountFormProps) {
+  const toast = useToast()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [confirmation, setConfirmation] = useState('')
@@ -250,6 +248,7 @@ function RegistrationForm({ copy }: AccountFormProps) {
       setPassword('')
       setConfirmation('')
       setFeedback({ kind: 'success', text: copy.accountCreated })
+      toast.success(copy.accountCreated)
     } catch (error: unknown) {
       setFeedback({ kind: 'error', text: errorMessage(error, copy.accountCreateError) })
     } finally {
@@ -319,6 +318,7 @@ function validateRegistration(
 }
 
 function PasswordForm({ copy }: AccountFormProps) {
+  const toast = useToast()
   const [currentPassword, setCurrentPassword] = useState('')
   const [password, setPassword] = useState('')
   const [confirmation, setConfirmation] = useState('')
@@ -341,6 +341,7 @@ function PasswordForm({ copy }: AccountFormProps) {
       setPassword('')
       setConfirmation('')
       setFeedback({ kind: 'success', text: copy.passwordUpdated })
+      toast.success(copy.passwordUpdated)
     } catch (error: unknown) {
       setFeedback({ kind: 'error', text: errorMessage(error, copy.passwordUpdateError) })
     } finally {

@@ -19,19 +19,25 @@
 
 import React, { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { Moon, Sun } from 'lucide-react'
+import oakleafLogo from '../../assets/apache-oakleaf.svg'
+import { usePreferences } from '../../app/preferences'
+import { pickText } from '../../i18n'
 import { login } from '../../services/auth-api'
+
 export function Login() {
+  const { theme, locale, toggleTheme, toggleLocale } = usePreferences()
+  const isDark = theme === 'dark'
   const [user, setUser] = useState('admin')
   const [password, setPassword] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [language, setLanguage] = useState<'zh' | 'en'>('zh')
   const nav = useNavigate()
-  const english = language === 'en'
+
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
     if (!user || !password) {
-      setError(english ? 'Please enter a username and password' : '请输入用户名和密码')
+      setError(pickText(locale, '请输入用户名和密码', 'Please enter a username and password'))
       return
     }
     setLoading(true)
@@ -41,40 +47,61 @@ export function Login() {
         localStorage.setItem('pixiu_session', JSON.stringify(data))
         nav('/gateway/overview', { replace: true })
       })
-      .catch((e) => setError(e.message || (english ? 'Login failed' : '登录失败')))
+      .catch((err) => setError(err.message || pickText(locale, '登录失败', 'Login failed')))
       .finally(() => setLoading(false))
   }
+
   return (
-    <div className="login-page">
+    <div className={isDark ? 'login-page dark' : 'login-page'}>
       <div className="login-panel">
-        <div className="login-language">
-          <button className="lang-btn" onClick={() => setLanguage(english ? 'zh' : 'en')}>
-            {english ? '中' : 'EN'}
+        <div className="login-controls">
+          <button
+            type="button"
+            className="lang-btn"
+            onClick={toggleLocale}
+            title={pickText(locale, '切换为英文', 'Switch to Chinese')}
+          >
+            {locale === 'zh-CN' ? 'EN' : '中'}
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={toggleTheme}
+            aria-label={
+              isDark
+                ? pickText(locale, '切换为浅色主题', 'Switch to light theme')
+                : pickText(locale, '切换为深色主题', 'Switch to dark theme')
+            }
+          >
+            {isDark ? <Sun size={16} /> : <Moon size={16} />}
           </button>
         </div>
         <div className="login-brand">
-          <div className="brand-mark">P</div>
+          <div className="brand-mark">
+            <img src={oakleafLogo} alt="Apache Pixiu" />
+          </div>
           <div>
             <strong>PIXIU</strong>
             <span>Gateway Admin</span>
           </div>
         </div>
         <div className="login-copy">
-          <p className="eyebrow">{english ? 'GATEWAY ADMIN' : '网关管理平台'}</p>
-          <h1>{english ? 'Sign in to Pixiu Admin' : '登录 Pixiu Admin'}</h1>
+          <h1>{pickText(locale, '登录 Pixiu Admin', 'Sign in to Pixiu Admin')}</h1>
           <p>
-            {english
-              ? 'Manage API routes, clusters, listeners, and traffic policies.'
-              : '管理 API 路由、集群、监听器与流量策略。'}
+            {pickText(
+              locale,
+              '管理 API 路由、集群、监听器与流量策略。',
+              'Manage API routes, clusters, listeners, and traffic policies.',
+            )}
           </p>
         </div>
         <form onSubmit={submit}>
           <label>
-            {english ? 'Username' : '用户名'}
+            {pickText(locale, '用户名', 'Username')}
             <input value={user} onChange={(e) => setUser(e.target.value)} autoComplete="username" />
           </label>
           <label>
-            {english ? 'Password' : '密码'}
+            {pickText(locale, '密码', 'Password')}
             <input
               type="password"
               value={password}
@@ -82,15 +109,23 @@ export function Login() {
               autoComplete="current-password"
             />
           </label>
-          {error && <div className="login-error">{error}</div>}
-          <button className="primary login-submit" disabled={loading}>
-            {loading ? (english ? 'Signing in…' : '登录中…') : english ? 'Sign in' : '登录'}
+          {error && (
+            <div className="login-error" role="alert">
+              {error}
+            </div>
+          )}
+          <button type="submit" className="primary login-submit" disabled={loading}>
+            {loading
+              ? pickText(locale, '登录中…', 'Signing in…')
+              : pickText(locale, '登录', 'Sign in')}
           </button>
         </form>
         <small className="login-hint">
-          {english
-            ? 'Default account: admin / pixiuadmin. Change the password after signing in.'
-            : '默认账号：admin / pixiuadmin。登录后请在个人中心修改密码。'}
+          {pickText(
+            locale,
+            '默认账号：admin / pixiuadmin。登录后请在个人中心修改密码。',
+            'Default account: admin / pixiuadmin. Change the password after signing in.',
+          )}
         </small>
       </div>
     </div>
