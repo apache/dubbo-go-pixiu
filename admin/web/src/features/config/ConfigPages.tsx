@@ -20,10 +20,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
+  ArrowRight,
   Boxes,
   Code2,
   FileCode2,
   GitBranch,
+  Info,
   Network,
   Plus,
   Radio,
@@ -46,6 +48,12 @@ import { baseApi } from '../../services/base-api'
 import { Locale, pickText, translateText } from '../../i18n'
 import { RouteBindingEditor } from './RouteBindingEditor'
 import { RouteBindingHistoryList } from './RouteBindingHistory'
+import {
+  classifyRouteLifecycle,
+  splitPathSegments,
+  type RouteFilterBucket,
+  type RouteLifecycleBadge,
+} from './routeDisplay'
 import { routeBindingApi } from '../../services/route-binding-api'
 import { asJsonObject, JsonObject } from '../../types/api'
 import type {
@@ -219,6 +227,11 @@ function Editor({
   )
 }
 
+function isEndpointUnavailable(message: string): boolean {
+  const lower = message.toLowerCase()
+  return lower.includes('404') || lower.includes('not found') || lower.includes('http_404')
+}
+
 function ErrorState({
   message,
   retry,
@@ -228,11 +241,24 @@ function ErrorState({
   readonly retry: () => void
   readonly locale: Locale
 }) {
+  const unavailable = isEndpointUnavailable(message)
   return (
     <div className="empty" role="alert">
-      <AlertCircle size={26} />
-      <b>{pickText(locale, '加载失败', 'Unable to load data')}</b>
-      <span>{message}</span>
+      {unavailable ? <Info size={26} /> : <AlertCircle size={26} />}
+      <b>
+        {unavailable
+          ? pickText(locale, '当前后端暂未开放此接口', 'Endpoint not registered on backend')
+          : pickText(locale, '加载失败', 'Unable to load data')}
+      </b>
+      <span>
+        {unavailable
+          ? pickText(
+              locale,
+              `后端返回未找到对应接口（${message}），待 Admin 后端注册该能力后即可使用。`,
+              `The connected Pixiu Admin backend does not expose this endpoint yet (${message}).`,
+            )
+          : message}
+      </span>
       <button type="button" className="secondary" onClick={retry}>
         {translateText(locale, '重试')}
       </button>
@@ -248,6 +274,7 @@ type ConfigRow = {
   subtitle: string
   kindLabel: string
   detail: string
+  pluginList: string[]
   status: ConfigFilter
 }
 
@@ -287,6 +314,7 @@ function configRow(kind: Kind, item: JsonObject, index: number, locale: Locale):
       subtitle: `#${id}`,
       kindLabel: String(item.type || 'Static'),
       detail: endpoint,
+      pluginList: [],
       status: item.address && item.port ? 'Connected' : 'Draft',
     }
   }
@@ -306,6 +334,7 @@ function configRow(kind: Kind, item: JsonObject, index: number, locale: Locale):
       subtitle: endpoint,
       kindLabel: 'HTTP',
       detail: locale === 'en-US' ? `${routeCount} routes` : `${routeCount} 条路由`,
+      pluginList: [],
       status: socket.address && socket.port ? 'Connected' : 'Draft',
     }
   }
@@ -318,6 +347,7 @@ function configRow(kind: Kind, item: JsonObject, index: number, locale: Locale):
     subtitle: locale === 'en-US' ? `${names.length} plugins` : `${names.length} 个插件`,
     kindLabel: pickText(locale, '插件组', 'Plugin group'),
     detail: names.length > 2 ? `${preview} +${names.length - 2}` : preview,
+    pluginList: names,
     status: names.length || String(item.content || '').trim() ? 'Connected' : 'Draft',
   }
 }
@@ -470,7 +500,6 @@ function ConfigListContent({
             <th>{tx(spec.typeColumn)}</th>
             <th>{tx(spec.detailColumn)}</th>
             <th>{tx('状态')}</th>
-            <th>{tx('更新时间')}</th>
             <th aria-label={tx('操作')} />
           </tr>
         </thead>
@@ -485,19 +514,30 @@ function ConfigListContent({
                 <span className="mono">{row.kindLabel}</span>
               </td>
               <td>
-                <span className="target" title={row.detail}>
-                  <DetailIcon size={16} />
-                  <span className="target-text">{row.detail}</span>
-                </span>
+                {kind === 'plugin' && row.pluginList.length > 0 ? (
+                  <div className="plugin-chain" title={row.pluginList.join(' → ')}>
+                    {row.pluginList.slice(0, 3).map((pluginName, idx) => (
+                      <span className="plugin-chip-wrap" key={`${pluginName}-${idx}`}>
+                        {idx > 0 && <ArrowRight size={12} aria-hidden="true" />}
+                        <span className="plugin-chip">{pluginName}</span>
+                      </span>
+                    ))}
+                    {row.pluginList.length > 3 && (
+                      <span className="plugin-chip muted">+{row.pluginList.length - 3}</span>
+                    )}
+                  </div>
+                ) : (
+                  <span className="target" title={row.detail}>
+                    <DetailIcon size={16} />
+                    <span className="target-text">{row.detail}</span>
+                  </span>
+                )}
               </td>
               <td>
                 <span className={`badge ${row.status.toLowerCase()}`}>
                   <i />
                   {configStatusLabel(locale, row.status)}
                 </span>
-              </td>
-              <td>
-                <span className="muted">—</span>
               </td>
               <td>
                 <div className="row-actions">
@@ -758,16 +798,17 @@ export function PluginGroupConfigPage({ locale }: { readonly locale: Locale }) {
   return <ConfigListPage kind="plugin" locale={locale} />
 }
 
-type RouteStatus = 'Published' | 'Draft'
+type RouteFilter = 'All' | RouteFilterBucket
 type RouteRow = {
   binding: RouteBinding
   id: string
   name: string
   path: string
   verb: string
-  target: string
-  status: RouteStatus
-  publishedEnabled: boolean | null
+  targetPrimary: string
+  targetSecondary: string
+  targetSearch: string
+  lifecycle: RouteLifecycleBadge
   publishedRevision: number
   publishStatus: RouteBindingPublishStatus
 }
@@ -786,12 +827,15 @@ function routeRow(
   const spec = asJsonObject(object.spec)
   const entry = asJsonObject(spec.entry)
   const service = asJsonObject(spec.serviceSelection)
+  const invocation = asJsonObject(spec.invocation)
   const name = String(object.metadata?.name || `route.${binding.resourceId}`)
   const publishedBinding = published.get(name)
   const publishedSpec = publishedBinding ? asJsonObject(publishedBinding.object.spec) : null
-  const targetLabel = [service.application, service.interface]
-    .filter((value) => typeof value === 'string' && value.trim())
-    .join(' / ')
+  const publishedEnabled = publishedBinding ? publishedSpec?.enabled !== false : null
+  const app = typeof service.application === 'string' ? service.application.trim() : ''
+  const invokeMethod = typeof invocation.method === 'string' ? invocation.method.trim() : ''
+  const iface = typeof service.interface === 'string' ? service.interface.trim() : ''
+  const targetPrimary = [app, invokeMethod].filter(Boolean).join(' · ')
 
   return {
     binding,
@@ -799,12 +843,164 @@ function routeRow(
     name,
     path: routeDisplayString(entry.path, '-'),
     verb: routeDisplayString(entry.method, 'GET').toUpperCase(),
-    target: targetLabel || pickText(locale, 'Dubbo 服务', 'Dubbo service'),
-    status: publishStatus.publishedExists && !publishStatus.dirty ? 'Published' : 'Draft',
-    publishedEnabled: publishedBinding ? publishedSpec?.enabled !== false : null,
+    targetPrimary: targetPrimary || pickText(locale, 'Dubbo 服务', 'Dubbo service'),
+    targetSecondary: iface,
+    targetSearch: `${app} ${invokeMethod} ${iface}`,
+    lifecycle: classifyRouteLifecycle(publishStatus, publishedEnabled, locale),
     publishedRevision: publishStatus.publishedRevision,
     publishStatus,
   }
+}
+
+function routeFilterLabel(locale: Locale, value: RouteFilter): string {
+  switch (value) {
+    case 'All':
+      return translateText(locale, '全部')
+    case 'Active':
+      return pickText(locale, '运行中', 'Active')
+    case 'Pending':
+      return pickText(locale, '待发布', 'Pending')
+    case 'Disabled':
+      return pickText(locale, '已停用', 'Disabled')
+  }
+}
+
+function RoutePathDisplay({ path }: { readonly path: string }) {
+  return (
+    <span className="route-path-code">
+      {splitPathSegments(path).map((segment, index) =>
+        segment.isParam ? (
+          <mark className="route-path-param" key={`${segment.text}-${index}`}>
+            {segment.text}
+          </mark>
+        ) : (
+          <span key={`${segment.text}-${index}`}>{segment.text}</span>
+        ),
+      )}
+    </span>
+  )
+}
+
+function RouteTableSection({
+  locale,
+  loading,
+  error,
+  rows,
+  filtered,
+  deletingRoute,
+  onRetry,
+  onCreate,
+  onEdit,
+  onRequestDelete,
+}: {
+  readonly locale: Locale
+  readonly loading: boolean
+  readonly error: string
+  readonly rows: RouteRow[]
+  readonly filtered: RouteRow[]
+  readonly deletingRoute: string | null
+  readonly onRetry: () => void
+  readonly onCreate: () => void
+  readonly onEdit: (row: RouteRow) => void
+  readonly onRequestDelete: (row: RouteRow) => void
+}) {
+  const tx = (value: string) => translateText(locale, value)
+
+  if (loading) return <div className="loading-skeleton" />
+  if (error) return <ErrorState message={error} retry={onRetry} locale={locale} />
+  if (rows.length === 0) {
+    return (
+      <div className="empty">
+        <GitBranch size={27} />
+        <b>{pickText(locale, '暂无 API 路由', 'No API routes')}</b>
+        <span>
+          {pickText(
+            locale,
+            '真实资源列表为空，点击右上角创建第一条路由。',
+            'No live resources yet. Use the button above to create the first route.',
+          )}
+        </span>
+        <button type="button" className="primary" onClick={onCreate}>
+          {pickText(locale, '新建 API 路由', 'Create API route')}
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <div className="table-wrap">
+      <table className="route-table">
+        <thead>
+          <tr>
+            <th>{pickText(locale, '入口与路由', 'Endpoint & route')}</th>
+            <th>{tx('后端目标')}</th>
+            <th>{tx('状态')}</th>
+            <th aria-label={tx('操作')} />
+          </tr>
+        </thead>
+        <tbody>
+          {filtered.map((row, index) => (
+            <tr key={`${row.id}-${row.verb}-${index}`}>
+              <td>
+                <button type="button" className="route-entry-cell-btn" onClick={() => onEdit(row)}>
+                  <span className="route-entry-line">
+                    <span className={`method ${row.verb.toLowerCase()}`}>{row.verb}</span>
+                    <RoutePathDisplay path={row.path} />
+                  </span>
+                  <small className="route-sub-key">{row.name}</small>
+                </button>
+              </td>
+              <td>
+                <div
+                  className="route-target-cell"
+                  title={[row.targetPrimary, row.targetSecondary].filter(Boolean).join(' · ')}
+                >
+                  <span className="route-target-primary">
+                    <Server size={15} />
+                    <span>{row.targetPrimary}</span>
+                  </span>
+                  {row.targetSecondary && (
+                    <small className="route-target-iface mono">{row.targetSecondary}</small>
+                  )}
+                </div>
+              </td>
+              <td>
+                <div className="route-status-stack">
+                  <span className={`badge ${row.lifecycle.tone}`}>
+                    <i />
+                    {row.lifecycle.primary}
+                  </span>
+                  {row.lifecycle.dirtyTag && (
+                    <span className="badge draft">
+                      <i />
+                      {row.lifecycle.dirtyTag}
+                    </span>
+                  )}
+                </div>
+              </td>
+              <td>
+                <div className="row-actions route-row-actions">
+                  <button type="button" className="link-btn" onClick={() => onEdit(row)}>
+                    {tx('编辑')}
+                  </button>
+                  <button
+                    type="button"
+                    className="link-btn danger-link"
+                    disabled={deletingRoute !== null}
+                    onClick={() => onRequestDelete(row)}
+                  >
+                    <Trash2 size={14} />
+                    {deletingRoute === row.name ? tx('删除中…') : tx('删除')}
+                  </button>
+                </div>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {filtered.length === 0 && <div className="empty compact-empty">{tx('没有匹配的路由')}</div>}
+    </div>
+  )
 }
 
 export function ResourcePage({
@@ -823,7 +1019,7 @@ export function ResourcePage({
   const title = pickText(locale, 'API 路由', 'API routes')
   const [rows, setRows] = useState<RouteRow[]>([])
   const [query, setQuery] = useState('')
-  const [status, setStatus] = useState<'All' | RouteStatus>('All')
+  const [status, setStatus] = useState<RouteFilter>('All')
   const [loading, setLoading] = useState(true)
   const [deletingRoute, setDeletingRoute] = useState<string | null>(null)
   const [pendingDeleteRow, setPendingDeleteRow] = useState<RouteRow | null>(null)
@@ -925,8 +1121,9 @@ export function ResourcePage({
   const counts = useMemo(
     () => ({
       All: rows.length,
-      Published: rows.filter((row) => row.status === 'Published').length,
-      Draft: rows.filter((row) => row.status === 'Draft').length,
+      Active: rows.filter((row) => row.lifecycle.filterBucket === 'Active').length,
+      Pending: rows.filter((row) => row.lifecycle.filterBucket === 'Pending').length,
+      Disabled: rows.filter((row) => row.lifecycle.filterBucket === 'Disabled').length,
     }),
     [rows],
   )
@@ -934,8 +1131,10 @@ export function ResourcePage({
     () =>
       rows.filter(
         (row) =>
-          (status === 'All' || row.status === status) &&
-          `${row.name} ${row.path} ${row.target}`.toLowerCase().includes(query.toLowerCase()),
+          (status === 'All' || row.lifecycle.filterBucket === status) &&
+          `${row.name} ${row.path} ${row.verb} ${row.targetSearch}`
+            .toLowerCase()
+            .includes(query.toLowerCase()),
       ),
     [query, rows, status],
   )
@@ -1010,8 +1209,6 @@ export function ResourcePage({
     }
   }
 
-  const statusLabel = (value: RouteStatus) => (value === 'Published' ? tx('已发布') : tx('草稿'))
-
   if (editor) {
     return (
       <RouteBindingEditor
@@ -1077,118 +1274,30 @@ export function ResourcePage({
             />
           </label>
           <div className="filters">
-            {(['All', 'Published', 'Draft'] as const).map((value) => (
+            {(['All', 'Active', 'Pending', 'Disabled'] as const).map((value) => (
               <button
                 type="button"
                 key={value}
                 className={`filter ${status === value ? 'active' : ''}`}
                 onClick={() => setStatus(value)}
               >
-                {value === 'All' ? tx('全部') : statusLabel(value)} <span>{counts[value]}</span>
+                {routeFilterLabel(locale, value)} <span>{counts[value]}</span>
               </button>
             ))}
           </div>
         </div>
-        {loading ? (
-          <div className="loading-skeleton" />
-        ) : error ? (
-          <ErrorState message={error} retry={() => void load()} locale={locale} />
-        ) : rows.length === 0 ? (
-          <div className="empty">
-            <GitBranch size={27} />
-            <b>{pickText(locale, '暂无 API 路由', 'No API routes')}</b>
-            <span>
-              {pickText(
-                locale,
-                '真实资源列表为空，点击右上角创建第一条路由。',
-                'No live resources yet. Use the button above to create the first route.',
-              )}
-            </span>
-            <button type="button" className="primary" onClick={openCreate}>
-              {pickText(locale, '新建 API 路由', 'Create API route')}
-            </button>
-          </div>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>{tx('路由')}</th>
-                  <th>{tx('请求方法')}</th>
-                  <th>{tx('后端目标')}</th>
-                  <th>{tx('发布状态')}</th>
-                  <th>{tx('已发布配置')}</th>
-                  <th>{tx('请求数')}</th>
-                  <th>{tx('更新时间')}</th>
-                  <th aria-label={tx('操作')} />
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((row, index) => (
-                  <tr key={`${row.id}-${row.verb}-${index}`}>
-                    <td>
-                      <b>{row.name}</b>
-                      <small>{row.path}</small>
-                    </td>
-                    <td>
-                      <span className={`method ${row.verb.toLowerCase()}`}>{row.verb}</span>
-                    </td>
-                    <td>
-                      <span className="target" title={row.target}>
-                        <Server size={16} />
-                        <span className="target-text">{row.target}</span>
-                      </span>
-                    </td>
-                    <td>
-                      <span className={`badge ${row.status.toLowerCase()}`}>
-                        <i />
-                        {statusLabel(row.status)}
-                      </span>
-                    </td>
-                    <td>
-                      {row.publishedEnabled === null ? (
-                        <span className="badge draft">
-                          <i />
-                          {tx('未发布')}
-                        </span>
-                      ) : (
-                        <span className={`badge ${row.publishedEnabled ? 'enabled' : 'disabled'}`}>
-                          <i />
-                          {row.publishedEnabled ? tx('已启用') : tx('已停用')}
-                        </span>
-                      )}
-                    </td>
-                    <td>
-                      <span className="mono muted">—</span>
-                    </td>
-                    <td>
-                      <span className="muted">—</span>
-                    </td>
-                    <td>
-                      <div className="row-actions route-row-actions">
-                        <button type="button" className="link-btn" onClick={() => openEdit(row)}>
-                          {tx('编辑')}
-                        </button>
-                        <button
-                          type="button"
-                          className="link-btn danger-link"
-                          disabled={deletingRoute !== null}
-                          onClick={() => setPendingDeleteRow(row)}
-                        >
-                          <Trash2 size={14} />
-                          {deletingRoute === row.name ? tx('删除中…') : tx('删除')}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {filtered.length === 0 && (
-              <div className="empty compact-empty">{tx('没有匹配的路由')}</div>
-            )}
-          </div>
-        )}
+        <RouteTableSection
+          locale={locale}
+          loading={loading}
+          error={error}
+          rows={rows}
+          filtered={filtered}
+          deletingRoute={deletingRoute}
+          onRetry={() => void load()}
+          onCreate={openCreate}
+          onEdit={openEdit}
+          onRequestDelete={setPendingDeleteRow}
+        />
       </div>
       {!loading && historyOnly.length > 0 && (
         <section className="panel route-diff-panel route-history-recovery-panel">

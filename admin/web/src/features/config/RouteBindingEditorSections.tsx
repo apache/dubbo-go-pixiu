@@ -27,12 +27,22 @@ import {
   Eye,
   FileCode2,
   GitCompareArrows,
+  History,
+  Info,
   Plus,
   Save,
   Send,
   Trash2,
 } from 'lucide-react'
 import { translateText } from '../../i18n'
+import {
+  classifyDiffChange,
+  describeRouteDiffPath,
+  formatParamSource,
+  parseParamSource,
+  type DiffChangeKind,
+  type ParamSourceKind,
+} from './routeDisplay'
 import type {
   AdminRouteBindingObject,
   RouteBindingDiff,
@@ -41,9 +51,11 @@ import type {
   RouteBindingPublishStatus,
 } from '../../types/api'
 import { RouteBindingHistoryList } from './RouteBindingHistory'
+import { stringifyRouteBindingYaml } from './RouteBindingEditorModel'
+import { YamlDiffView } from './YamlDiffView'
 
 export type EditorTab = 'form' | 'preview' | 'diff' | 'history' | 'yaml'
-export type BusyAction = '' | 'save' | 'publish' | 'validate' | 'preview' | 'diff'
+export type BusyAction = '' | 'save' | 'publish' | 'validate' | 'preview' | 'diff' | 'delete'
 export type Notice = { tone: 'success' | 'error'; text: string }
 export type RouteEditorOptions = {
   readonly entryProtocols: string[]
@@ -85,6 +97,8 @@ type HeaderProps = {
 type TabsProps = {
   readonly isEnglish: boolean
   readonly activeTab: EditorTab
+  readonly diffCount?: number
+  readonly historyCount?: number
   readonly onChange: (tab: EditorTab) => void
 }
 
@@ -93,10 +107,12 @@ type IdentityCardProps = {
   readonly mode: 'create' | 'edit'
   readonly entry: RouteEntry
   readonly name: string
+  readonly enabled: boolean
   readonly issueMessage: IssueMessage
   readonly onNameChange: (value: string) => void
   readonly onPathChange: (value: string) => void
   readonly onMethodChange: (value: string) => void
+  readonly onEnabledChange: (enabled: boolean) => void
   readonly entryProtocols: string[]
   readonly httpMethods: string[]
 }
@@ -118,19 +134,27 @@ type ParamCardProps = {
   readonly onRemove: (index: number) => void
 }
 
-type PublishCardProps = {
+type DangerZoneCardProps = {
   readonly isEnglish: boolean
-  readonly enabled: boolean
-  readonly onEnabledChange: (enabled: boolean) => void
+  readonly routeName: string
+  readonly busy: BusyAction
+  readonly onRequestDelete?: () => void
 }
 
-type FormViewProps = IdentityCardProps & TargetCardProps & ParamCardProps & PublishCardProps
+type FormViewProps = IdentityCardProps &
+  TargetCardProps &
+  ParamCardProps & {
+    readonly busy: BusyAction
+    readonly onRequestDelete?: () => void
+  }
 
 type DiffViewProps = {
   readonly isEnglish: boolean
   readonly diffData: RouteBindingDiff | null
+  readonly needsSave: boolean
   readonly busy: BusyAction
   readonly onRefresh: () => void
+  readonly onSaveAndDiff: () => void
 }
 
 type HistoryViewProps = {
@@ -162,6 +186,7 @@ type ContentProps = {
   readonly object: AdminRouteBindingObject
   readonly busy: BusyAction
   readonly diffData: RouteBindingDiff | null
+  readonly needsSaveForDiff: boolean
   readonly previewYaml: string
   readonly routeYaml: string
   readonly yamlError: string
@@ -175,7 +200,9 @@ type ContentProps = {
   readonly onParamUpdate: (index: number, patch: Partial<RouteBindingParam>) => void
   readonly onParamRemove: (index: number) => void
   readonly onEnabledChange: (enabled: boolean) => void
+  readonly onRequestDelete?: () => void
   readonly onRefreshDiff: () => void
+  readonly onSaveAndDiff: () => void
   readonly onApplyYaml: () => void
   readonly onChangeYaml: (value: string) => void
   readonly onPreview: () => void
@@ -198,6 +225,7 @@ function actionLabel(
     validate: ['Checking...', '校验中...'],
     preview: ['Generating...', '生成中...'],
     diff: ['Loading...', '加载中...'],
+    delete: ['Deleting...', '删除中...'],
   }
   return isEnglish ? labels[action][0] : labels[action][1]
 }
@@ -374,14 +402,22 @@ type ContractProps = {
 
 export function RouteEditorContract({ isEnglish }: ContractProps) {
   return (
-    <div className="route-editor-contract">
-      <span className="route-contract-mark">{isEnglish ? 'ATOMIC PUBLISH' : '原子发布'}</span>
-      <span>
+    <details className="route-editor-contract-details">
+      <summary>
+        <Info size={14} />
+        <span className="route-contract-mark">{isEnglish ? 'ATOMIC PUBLISH' : '原子发布说明'}</span>
+        <span className="route-contract-summary-hint">
+          {isEnglish
+            ? 'Save updates draft only; Publish commits this route atomically.'
+            : '保存仅更新草稿；发布将按单条路由原子写入网关配置（点击展开详情）。'}
+        </span>
+      </summary>
+      <p>
         {isEnglish
-          ? 'Saving updates this route draft. Publishing replaces only this route in one etcd transaction; runtime loading is not acknowledged.'
-          : '保存只更新当前路由草稿。发布会通过一次 etcd 事务只替换当前路由；此处不代表 Pixiu 运行时已确认加载。'}
-      </span>
-    </div>
+          ? 'Saving updates this route draft. Publishing replaces only this route in one etcd transaction; runtime loading is not acknowledged here.'
+          : '保存只更新当前路由草稿。发布会通过一次 etcd 事务只替换当前路由；此处不代表 Pixiu 运行时已完成加载确认。'}
+      </p>
+    </details>
   )
 }
 
@@ -406,7 +442,13 @@ export function RouteEditorNotice({ notice }: NoticeProps) {
   )
 }
 
-export function RouteEditorTabs({ isEnglish, activeTab, onChange }: TabsProps) {
+export function RouteEditorTabs({
+  isEnglish,
+  activeTab,
+  diffCount,
+  historyCount,
+  onChange,
+}: TabsProps) {
   return (
     <div
       className="route-editor-tabs"
@@ -423,15 +465,6 @@ export function RouteEditorTabs({ isEnglish, activeTab, onChange }: TabsProps) {
         {isEnglish ? 'Form' : '表单'}
       </button>
       <button
-        className={activeTab === 'preview' ? 'active' : ''}
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'preview'}
-        onClick={() => onChange('preview')}
-      >
-        <Eye size={14} /> {isEnglish ? 'Preview' : '预览'}
-      </button>
-      <button
         className={activeTab === 'diff' ? 'active' : ''}
         type="button"
         role="tab"
@@ -439,6 +472,9 @@ export function RouteEditorTabs({ isEnglish, activeTab, onChange }: TabsProps) {
         onClick={() => onChange('diff')}
       >
         <GitCompareArrows size={14} /> Diff
+        {typeof diffCount === 'number' && diffCount > 0 && (
+          <em className="tab-count">{diffCount}</em>
+        )}
       </button>
       <button
         className={activeTab === 'history' ? 'active' : ''}
@@ -447,7 +483,19 @@ export function RouteEditorTabs({ isEnglish, activeTab, onChange }: TabsProps) {
         aria-selected={activeTab === 'history'}
         onClick={() => onChange('history')}
       >
-        {isEnglish ? 'History' : '历史'}
+        <History size={14} /> {isEnglish ? 'History' : '历史'}
+        {typeof historyCount === 'number' && historyCount > 0 && (
+          <em className="tab-count">{historyCount}</em>
+        )}
+      </button>
+      <button
+        className={activeTab === 'preview' ? 'active' : ''}
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'preview'}
+        onClick={() => onChange('preview')}
+      >
+        <Eye size={14} /> {isEnglish ? 'Preview' : '预览'}
       </button>
       <button
         className={activeTab === 'yaml' ? 'active' : ''}
@@ -462,15 +510,22 @@ export function RouteEditorTabs({ isEnglish, activeTab, onChange }: TabsProps) {
   )
 }
 
+function routeToggleStatusLabel(enabled: boolean, isEnglish: boolean): string {
+  if (enabled) return isEnglish ? 'Enabled' : '已开启'
+  return isEnglish ? 'Paused' : '已关闭'
+}
+
 function RouteIdentityCard({
   isEnglish,
   mode,
   entry,
   name,
+  enabled,
   issueMessage,
   onNameChange,
   onPathChange,
   onMethodChange,
+  onEnabledChange,
   entryProtocols,
   httpMethods,
 }: IdentityCardProps) {
@@ -547,6 +602,26 @@ function RouteIdentityCard({
           </div>
           {methodIssue && <small className="route-field-error">{methodIssue}</small>}
         </fieldset>
+      </div>
+      <div className="route-inline-toggle">
+        <div className="route-inline-toggle-copy">
+          <strong>{isEnglish ? 'Enable route on publish' : '启用路由'}</strong>
+          <small>
+            {isEnglish
+              ? 'Disabling and publishing pauses traffic matching while keeping this route configuration.'
+              : '关闭并发布后将暂停匹配流量，但保留路由配置本身。'}
+          </small>
+        </div>
+        <label className="route-switch">
+          <input
+            type="checkbox"
+            checked={enabled}
+            aria-label={isEnglish ? 'Enable route' : '启用路由'}
+            onChange={(event) => onEnabledChange(event.target.checked)}
+          />
+          <span className="route-switch-track" />
+          <span>{routeToggleStatusLabel(enabled, isEnglish)}</span>
+        </label>
       </div>
     </section>
   )
@@ -656,6 +731,29 @@ type ParamRowProps = {
   readonly onRemove: (index: number) => void
 }
 
+const PARAM_SOURCE_OPTIONS: Array<{
+  readonly kind: ParamSourceKind
+  readonly zh: string
+  readonly en: string
+  readonly placeholder: string
+}> = [
+  { kind: 'uri', zh: '路径参数 (uri.)', en: 'Path (uri.)', placeholder: 'id' },
+  {
+    kind: 'queryStrings',
+    zh: '查询参数 (queryStrings.)',
+    en: 'Query (queryStrings.)',
+    placeholder: 'page',
+  },
+  { kind: 'headers', zh: '请求头 (headers.)', en: 'Header (headers.)', placeholder: 'X-User-Id' },
+  {
+    kind: 'requestBody',
+    zh: '请求体 (requestBody.)',
+    en: 'Body (requestBody.)',
+    placeholder: 'user.name',
+  },
+  { kind: 'custom', zh: '自定义表达式', en: 'Custom expression', placeholder: 'queryStrings.page' },
+]
+
 function RouteParamRow({
   isEnglish,
   param,
@@ -668,18 +766,45 @@ function RouteParamRow({
   const fromIssue = issueMessage(`spec.invocation.parameters[${index}].from`)
   const toIssue = issueMessage(`spec.invocation.parameters[${index}].to`)
   const typeIssue = issueMessage(`spec.invocation.parameters[${index}].type`)
+  const parsed = parseParamSource(param.from)
+  const activeOption =
+    PARAM_SOURCE_OPTIONS.find((item) => item.kind === parsed.kind) ?? PARAM_SOURCE_OPTIONS[0]
+
+  const handleKindChange = (nextKind: ParamSourceKind) => {
+    const nextFrom = formatParamSource(nextKind, parsed.key)
+    onUpdate(index, { from: nextFrom })
+  }
+
+  const handleKeyChange = (nextKey: string) => {
+    onUpdate(index, { from: formatParamSource(parsed.kind, nextKey) })
+  }
+
   return (
-    <div className="route-param-row" key={`${index}-${param.from}`}>
-      <label className="route-param-field">
+    <div className="route-param-row" key={`${index}-${param.to}`}>
+      <div className="route-param-field">
         <span>{isEnglish ? 'HTTP source' : 'HTTP 来源'}</span>
-        <input
-          value={param.from}
-          aria-invalid={Boolean(fromIssue)}
-          placeholder="queryStrings.page"
-          onChange={(event) => onUpdate(index, { from: event.target.value })}
-        />
+        <div className="route-param-source-group">
+          <select
+            aria-label={isEnglish ? 'HTTP parameter location' : 'HTTP 来源类型'}
+            value={parsed.kind}
+            onChange={(event) => handleKindChange(event.target.value as ParamSourceKind)}
+          >
+            {PARAM_SOURCE_OPTIONS.map((option) => (
+              <option key={option.kind} value={option.kind}>
+                {isEnglish ? option.en : option.zh}
+              </option>
+            ))}
+          </select>
+          <input
+            aria-label={isEnglish ? 'HTTP parameter name' : 'HTTP 参数名'}
+            value={parsed.key}
+            aria-invalid={Boolean(fromIssue)}
+            placeholder={activeOption.placeholder}
+            onChange={(event) => handleKeyChange(event.target.value)}
+          />
+        </div>
         {fromIssue && <small className="route-field-error">{fromIssue}</small>}
-      </label>
+      </div>
       <label className="route-param-field">
         <span>{isEnglish ? 'Argument index' : '参数位置'}</span>
         <input
@@ -778,28 +903,40 @@ function RouteParamsCard({
   )
 }
 
-function RoutePublishCard({ isEnglish, enabled, onEnabledChange }: PublishCardProps) {
+function RouteDangerZoneCard({ isEnglish, routeName, busy, onRequestDelete }: DangerZoneCardProps) {
+  if (!onRequestDelete) return null
   return (
-    <section className="panel route-publish-panel">
-      <div>
-        <h2>{isEnglish ? 'Release and lifecycle' : '发布与生命周期'}</h2>
-        <span>
-          {isEnglish
-            ? 'This is the draft setting. It enters the published configuration only after this route is published.'
-            : '这里配置的是草稿启停状态，只有发布后才会进入已发布配置。'}
-        </span>
+    <section className="panel danger-zone-panel">
+      <div className="panel-head">
+        <div>
+          <h2>{isEnglish ? 'Danger zone' : '危险操作'}</h2>
+          <span>
+            {isEnglish
+              ? 'Destructive actions for this route. Confirm the impact before continuing.'
+              : '针对当前路由的删除操作，请确认影响范围后再执行。'}
+          </span>
+        </div>
       </div>
-      <div className="route-switches">
-        <label className="route-switch">
-          <input
-            type="checkbox"
-            checked={enabled}
-            aria-label={isEnglish ? 'Enable route' : '启用路由'}
-            onChange={(event) => onEnabledChange(event.target.checked)}
-          />
-          <span className="route-switch-track" />
-          <span>{isEnglish ? 'Route enabled' : '启用路由'}</span>
-        </label>
+      <div className="danger-zone-list">
+        <div className="danger-zone-row">
+          <div className="danger-zone-copy">
+            <strong>{isEnglish ? 'Delete route' : '删除路由'}</strong>
+            <small>
+              {isEnglish
+                ? `Removes draft and published config for “${routeName}”. Published history remains recoverable on the routes list.`
+                : `移除路由「${routeName}」的草稿与已发布配置，发布历史将保留以便在列表页恢复。`}
+            </small>
+          </div>
+          <button
+            type="button"
+            className="secondary danger-outline-btn"
+            disabled={busy !== ''}
+            onClick={onRequestDelete}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+            {actionLabel(isEnglish, busy, 'delete', isEnglish ? 'Delete route' : '删除路由')}
+          </button>
+        </div>
       </div>
     </section>
   )
@@ -814,6 +951,7 @@ function RouteFormView(props: FormViewProps) {
     target,
     params,
     enabled,
+    busy,
     issueMessage,
     entryProtocols,
     httpMethods,
@@ -826,6 +964,7 @@ function RouteFormView(props: FormViewProps) {
     onUpdate,
     onRemove,
     onEnabledChange,
+    onRequestDelete,
   } = props
   return (
     <>
@@ -835,10 +974,12 @@ function RouteFormView(props: FormViewProps) {
           mode={mode}
           entry={entry}
           name={name}
+          enabled={enabled}
           issueMessage={issueMessage}
           onNameChange={onNameChange}
           onPathChange={onPathChange}
           onMethodChange={onMethodChange}
+          onEnabledChange={onEnabledChange}
           entryProtocols={entryProtocols}
           httpMethods={httpMethods}
         />
@@ -858,9 +999,27 @@ function RouteFormView(props: FormViewProps) {
         onUpdate={onUpdate}
         onRemove={onRemove}
       />
-      <RoutePublishCard isEnglish={isEnglish} enabled={enabled} onEnabledChange={onEnabledChange} />
+      {mode === 'edit' && (
+        <RouteDangerZoneCard
+          isEnglish={isEnglish}
+          routeName={name}
+          busy={busy}
+          onRequestDelete={onRequestDelete}
+        />
+      )}
     </>
   )
+}
+
+function diffKindLabel(kind: DiffChangeKind, isEnglish: boolean): string {
+  if (kind === 'added') return isEnglish ? 'Added' : '新增'
+  if (kind === 'removed') return isEnglish ? 'Removed' : '移除'
+  return isEnglish ? 'Modified' : '修改'
+}
+
+function saveAndDiffLabel(busy: BusyAction, isEnglish: boolean): string {
+  if (busy === 'save') return isEnglish ? 'Saving…' : '保存中…'
+  return isEnglish ? 'Save draft & compare' : '保存草稿并对比'
 }
 
 function DiffRow({
@@ -870,9 +1029,17 @@ function DiffRow({
   readonly isEnglish: boolean
   readonly change: RouteBindingDiff['changes'][number]
 }) {
+  const kind = classifyDiffChange(change)
+  const label = describeRouteDiffPath(change.path, isEnglish)
   return (
     <div className="route-diff-row" key={change.path}>
-      <code>{change.path}</code>
+      <div className="route-diff-field">
+        <div className="route-diff-field-head">
+          <strong>{label}</strong>
+          <span className={`diff-kind-tag ${kind}`}>{diffKindLabel(kind, isEnglish)}</span>
+        </div>
+        <code>{change.path}</code>
+      </div>
       <div className="route-diff-value before">
         <small>{isEnglish ? 'Published' : '已发布'}</small>
         <pre>{formatDiffValue(change.before)}</pre>
@@ -885,15 +1052,92 @@ function DiffRow({
   )
 }
 
+function RouteDiffSummary({
+  isEnglish,
+  diffData,
+}: {
+  readonly isEnglish: boolean
+  readonly diffData: RouteBindingDiff
+}) {
+  const counts = diffData.changes.reduce(
+    (acc, change) => {
+      acc[classifyDiffChange(change)] += 1
+      return acc
+    },
+    { added: 0, modified: 0, removed: 0 },
+  )
+  const firstPublish = !diffData.published
+  return (
+    <div className="route-diff-summary">
+      <strong>
+        {isEnglish
+          ? `${diffData.changes.length} field change(s)`
+          : `共 ${diffData.changes.length} 项配置变更`}
+      </strong>
+      {firstPublish && (
+        <span className="badge draft">
+          <i />
+          {isEnglish ? 'First publication preview' : '首次发布预览'}
+        </span>
+      )}
+      <div className="route-diff-counters">
+        {counts.added > 0 && (
+          <span className="diff-kind-tag added">
+            +{counts.added} {isEnglish ? 'added' : '新增'}
+          </span>
+        )}
+        {counts.modified > 0 && (
+          <span className="diff-kind-tag modified">
+            ~{counts.modified} {isEnglish ? 'modified' : '修改'}
+          </span>
+        )}
+        {counts.removed > 0 && (
+          <span className="diff-kind-tag removed">
+            -{counts.removed} {isEnglish ? 'removed' : '移除'}
+          </span>
+        )}
+      </div>
+    </div>
+  )
+}
+
+type DiffViewMode = 'yaml' | 'fields'
+
 function RouteDiffContent({
   isEnglish,
   diffData,
+  viewMode,
+  needsSave,
   busy,
-}: Pick<DiffViewProps, 'isEnglish' | 'diffData' | 'busy'>) {
+  onSaveAndDiff,
+}: Pick<DiffViewProps, 'isEnglish' | 'diffData' | 'needsSave' | 'busy' | 'onSaveAndDiff'> & {
+  readonly viewMode: DiffViewMode
+}) {
+  if (needsSave) {
+    return (
+      <div className="route-diff-empty">
+        <Save size={22} />
+        <b>
+          {isEnglish
+            ? 'Save draft to compare against the published version'
+            : '当前表单有未保存改动'}
+        </b>
+        <span>
+          {isEnglish
+            ? 'Diff compares the saved draft in etcd with the currently published snapshot.'
+            : '保存草稿后即可对比草稿与当前已发布版本之间的逐项差异。'}
+        </span>
+        <button type="button" className="primary" disabled={busy !== ''} onClick={onSaveAndDiff}>
+          <Save size={14} />
+          {saveAndDiffLabel(busy, isEnglish)}
+        </button>
+      </div>
+    )
+  }
   if (!diffData) {
     return busy === 'diff' ? (
       <div className="route-diff-empty">
-        <div className="loading-skeleton" />
+        <div className="loading-skeleton" style={{ width: '100%', margin: 0 }} />
       </div>
     ) : (
       <div className="route-diff-empty">
@@ -915,16 +1159,37 @@ function RouteDiffContent({
       </div>
     )
   }
+
+  const beforeYaml = diffData.published ? stringifyRouteBindingYaml(diffData.published.object) : ''
+  const afterYaml = diffData.draft ? stringifyRouteBindingYaml(diffData.draft.object) : ''
+
   return (
-    <div className="route-diff-list">
-      {diffData.changes.map((change) => (
-        <DiffRow key={change.path} isEnglish={isEnglish} change={change} />
-      ))}
-    </div>
+    <>
+      <RouteDiffSummary isEnglish={isEnglish} diffData={diffData} />
+      {viewMode === 'yaml' ? (
+        <div className="route-diff-yaml-wrap">
+          <YamlDiffView beforeYaml={beforeYaml} afterYaml={afterYaml} isEnglish={isEnglish} />
+        </div>
+      ) : (
+        <div className="route-diff-list">
+          {diffData.changes.map((change) => (
+            <DiffRow key={change.path} isEnglish={isEnglish} change={change} />
+          ))}
+        </div>
+      )}
+    </>
   )
 }
 
-function RouteDiffView({ isEnglish, diffData, busy, onRefresh }: DiffViewProps) {
+function RouteDiffView({
+  isEnglish,
+  diffData,
+  needsSave,
+  busy,
+  onRefresh,
+  onSaveAndDiff,
+}: DiffViewProps) {
+  const [viewMode, setViewMode] = useState<DiffViewMode>('yaml')
   return (
     <section className="panel route-diff-panel">
       <div className="panel-head">
@@ -936,17 +1201,51 @@ function RouteDiffView({ isEnglish, diffData, busy, onRefresh }: DiffViewProps) 
               : '对比当前路由草稿与已发布版本。'}
           </span>
         </div>
-        <button className="secondary" type="button" disabled={busy !== ''} onClick={onRefresh}>
-          <GitCompareArrows size={14} />
-          {actionLabel(
-            isEnglish,
-            busy,
-            'diff',
-            translateText(isEnglish ? 'en-US' : 'zh-CN', '刷新 Diff'),
-          )}
-        </button>
+        <div className="route-diff-head-actions">
+          <div
+            className="filters"
+            role="group"
+            aria-label={isEnglish ? 'Diff view mode' : 'Diff 视图模式'}
+          >
+            <button
+              type="button"
+              className={`filter${viewMode === 'yaml' ? ' active' : ''}`}
+              onClick={() => setViewMode('yaml')}
+            >
+              YAML Diff
+            </button>
+            <button
+              type="button"
+              className={`filter${viewMode === 'fields' ? ' active' : ''}`}
+              onClick={() => setViewMode('fields')}
+            >
+              {isEnglish ? 'Fields' : '字段对比'}
+            </button>
+          </div>
+          <button
+            className="secondary"
+            type="button"
+            disabled={busy !== '' || needsSave}
+            onClick={onRefresh}
+          >
+            <GitCompareArrows size={14} />
+            {actionLabel(
+              isEnglish,
+              busy,
+              'diff',
+              translateText(isEnglish ? 'en-US' : 'zh-CN', '刷新 Diff'),
+            )}
+          </button>
+        </div>
       </div>
-      <RouteDiffContent isEnglish={isEnglish} diffData={diffData} busy={busy} />
+      <RouteDiffContent
+        isEnglish={isEnglish}
+        diffData={diffData}
+        viewMode={viewMode}
+        needsSave={needsSave}
+        busy={busy}
+        onSaveAndDiff={onSaveAndDiff}
+      />
     </section>
   )
 }
@@ -1170,6 +1469,7 @@ export function RouteEditorContent({
   object,
   busy,
   diffData,
+  needsSaveForDiff,
   previewYaml,
   routeYaml,
   yamlError,
@@ -1183,7 +1483,9 @@ export function RouteEditorContent({
   onParamUpdate,
   onParamRemove,
   onEnabledChange,
+  onRequestDelete,
   onRefreshDiff,
+  onSaveAndDiff,
   onApplyYaml,
   onChangeYaml,
   onPreview,
@@ -1220,6 +1522,7 @@ export function RouteEditorContent({
         }}
         params={object.spec.invocation.parameters}
         enabled={object.spec.enabled}
+        busy={busy}
         issueMessage={issueMessage}
         entryProtocols={options?.entryProtocols || []}
         httpMethods={options?.httpMethods || []}
@@ -1232,6 +1535,7 @@ export function RouteEditorContent({
         onUpdate={onParamUpdate}
         onRemove={onParamRemove}
         onEnabledChange={onEnabledChange}
+        onRequestDelete={onRequestDelete}
       />
     )
   }
@@ -1240,8 +1544,10 @@ export function RouteEditorContent({
       <RouteDiffView
         isEnglish={isEnglish}
         diffData={diffData}
+        needsSave={needsSaveForDiff}
         busy={busy}
         onRefresh={onRefreshDiff}
+        onSaveAndDiff={onSaveAndDiff}
       />
     )
   }

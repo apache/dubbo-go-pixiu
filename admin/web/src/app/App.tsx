@@ -20,8 +20,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import {
-  Activity,
-  BarChart3,
   BookOpen,
   Boxes,
   ChevronDown,
@@ -49,7 +47,8 @@ import { listenerApi } from '../services/listener-api'
 import { profileApi } from '../services/profile-api'
 import { readSession } from '../services/session'
 import { routeBindingApi } from '../services/route-binding-api'
-import { ConfirmDialog, PageHeader } from '../components/ui'
+import { ConfirmDialog } from '../components/ui'
+import { OverviewPage } from '../features/overview/OverviewPage'
 import {
   BaseInfoPage,
   ClusterConfigPage,
@@ -508,7 +507,7 @@ function useGatewayCounts(section: Section) {
     }
   }, [section])
 
-  return { counts, backendHealth, updateResourceCount }
+  return { counts, setCounts, backendHealth, updateResourceCount }
 }
 
 function useNavigationGuard(
@@ -590,7 +589,7 @@ function AppContent() {
   )
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
-  const { counts, backendHealth, updateResourceCount } = useGatewayCounts(section)
+  const { counts, setCounts, backendHealth, updateResourceCount } = useGatewayCounts(section)
   const tx = useCallback((value: string) => translateText(locale, value), [locale])
 
   useEffect(() => {
@@ -615,11 +614,11 @@ function AppContent() {
   const content = useMemo(() => {
     if (section === 'Overview') {
       return (
-        <Overview
+        <OverviewPage
           locale={locale}
-          tx={tx}
-          counts={counts}
-          onRoutes={() => requestDestination('API routes')}
+          onNavigate={requestDestination}
+          onOpenRoute={(name) => openRoute(name)}
+          onCountsSync={setCounts}
         />
       )
     }
@@ -645,13 +644,12 @@ function AppContent() {
   }, [
     section,
     locale,
-    tx,
-    counts,
     updateResourceCount,
     routeName,
     openRoute,
     requestDestination,
     setClusterDirty,
+    setCounts,
   ])
 
   return (
@@ -695,160 +693,5 @@ function AppContent() {
         onConfirmLeave={confirmLeave}
       />
     </div>
-  )
-}
-
-function Overview({
-  locale,
-  tx,
-  counts,
-  onRoutes,
-}: {
-  readonly locale: Locale
-  readonly tx: (v: string) => string
-  readonly counts: { resources: number; clusters: number; listeners: number }
-  readonly onRoutes: () => void
-}) {
-  const metrics = [
-    ['API routes', String(counts.resources), GitBranch],
-    ['Clusters', String(counts.clusters), Boxes],
-    ['Listeners', String(counts.listeners), Network],
-    ['P95 latency', '—', Activity],
-  ] as const
-  const recentChanges =
-    locale === 'zh-CN'
-      ? ([
-          ['新增路由', 'order.query', '/api/orders/:id', '8 分钟前', 'created'],
-          ['更新集群', 'order-service', '连接配置已更新', '22 分钟前', 'updated'],
-          ['暂停路由', 'catalog.search', '/api/catalog/search', '昨天', 'paused'],
-        ] as const)
-      : ([
-          ['New route', 'order.query', '/api/orders/:id', '8 min ago', 'created'],
-          [
-            'Updated cluster',
-            'order-service',
-            'Connection config updated',
-            '22 min ago',
-            'updated',
-          ],
-          ['Paused route', 'catalog.search', '/api/catalog/search', 'Yesterday', 'paused'],
-        ] as const)
-
-  return (
-    <>
-      <PageHeader
-        title={pickText(locale, '网关运行概览', 'Gateway overview')}
-        description={pickText(
-          locale,
-          '汇总当前 Pixiu Admin 后端的实时配置规模与运行状态。',
-          'Live configuration counts from the connected Pixiu Admin backend.',
-        )}
-        actions={
-          <button type="button" className="primary" onClick={onRoutes}>
-            <GitBranch size={15} /> {tx('API routes')}
-          </button>
-        }
-      />
-      <div className="metric-grid">
-        {metrics.map(([label, value, Icon]) => (
-          <div className="metric" key={label}>
-            <div className="metric-top">
-              <span>{tx(label)}</span>
-              <Icon size={17} />
-            </div>
-            <strong>{value}</strong>
-            <small>
-              {label === 'P95 latency'
-                ? pickText(locale, '后端暂未提供指标接口', 'No metrics endpoint yet')
-                : pickText(locale, '实时配置数量', 'Live config count')}
-            </small>
-          </div>
-        ))}
-      </div>
-      <div className="grid-main">
-        <section className="panel traffic">
-          <div className="panel-head">
-            <div>
-              <h2>{pickText(locale, '流量趋势', 'Traffic volume')}</h2>
-              <span>
-                {pickText(
-                  locale,
-                  '当前后端未提供流量指标接口',
-                  'The backend does not expose traffic metrics yet',
-                )}
-              </span>
-            </div>
-            <span className="badge paused">
-              <i />
-              {pickText(locale, '待接入', 'Not available')}
-            </span>
-          </div>
-          <div className="unavailable">
-            <Activity size={26} />
-            <b>{pickText(locale, '暂无流量指标', 'No traffic metrics')}</b>
-            <span>
-              {pickText(
-                locale,
-                '配置管理接口已接通；指标接口加入后这里会自动接入。',
-                'Configuration APIs are connected. This panel is ready for a metrics endpoint.',
-              )}
-            </span>
-          </div>
-        </section>
-        <section className="panel rank">
-          <div className="panel-head">
-            <div>
-              <h2>{pickText(locale, '请求排行', 'Request ranking')}</h2>
-              <span>
-                {pickText(locale, '按后台请求次数排序', 'Ranked by backend request count')}
-              </span>
-            </div>
-            <BarChart3 size={17} />
-          </div>
-          <div className="unavailable request-rank-empty">
-            <BarChart3 size={26} />
-            <b>{pickText(locale, '待接入', 'Pending integration')}</b>
-            <span>
-              {pickText(
-                locale,
-                '后续这里会列出后台请求次数排名。',
-                'Backend request counts will be ranked here once metrics are connected.',
-              )}
-            </span>
-          </div>
-        </section>
-      </div>
-      <section className="panel recent recent-changes">
-        <div className="panel-head">
-          <div>
-            <h2>{pickText(locale, '最近配置变更', 'Recent configuration changes')}</h2>
-            <span>
-              {pickText(
-                locale,
-                '网关资源的最近操作记录',
-                'Latest activity across gateway resources',
-              )}
-            </span>
-          </div>
-          <span className="badge draft">
-            <i />
-            {pickText(locale, '演示数据', 'Mock data')}
-          </span>
-        </div>
-        <div className="change-list">
-          {recentChanges.map(([kind, title, detail, time, tone]) => (
-            <div className="change-row" key={`${kind}-${title}`}>
-              <i className={`change-marker ${tone}`} />
-              <div className="change-copy">
-                <strong>{title}</strong>
-                <small>{detail}</small>
-              </div>
-              <span className="change-kind">{kind}</span>
-              <span className="change-time">{time}</span>
-            </div>
-          ))}
-        </div>
-      </section>
-    </>
   )
 }
