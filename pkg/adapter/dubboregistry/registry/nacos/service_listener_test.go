@@ -141,3 +141,18 @@ func TestGenerateURL_MissingProtocol(t *testing.T) {
 	url := generateURL(instance)
 	assert.Nil(t, url)
 }
+
+func TestServiceListener_WatchAndHandle(t *testing.T) {
+	l := &serviceListener{
+		exit: make(chan struct{}),
+	}
+
+	// Call WatchAndHandle multiple times - should not panic
+	// sync.Once ensures the warning is only logged once
+	l.WatchAndHandle()
+	l.WatchAndHandle()
+	l.WatchAndHandle()
+
+	// If we reach here without panic, the test passes
+	// The method should log a warning but not crash
+}

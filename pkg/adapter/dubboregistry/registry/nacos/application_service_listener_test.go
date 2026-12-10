@@ -119,3 +119,18 @@ func TestToNacosInstance(t *testing.T) {
 	assert.True(t, result.IsEnable())
 	assert.True(t, result.IsHealthy())
 }
+
+func TestAppServiceListener_WatchAndHandle(t *testing.T) {
+	l := &appServiceListener{
+		exit: make(chan struct{}),
+	}
+
+	// Call WatchAndHandle multiple times - should not panic
+	// sync.Once ensures the warning is only logged once
+	l.WatchAndHandle()
+	l.WatchAndHandle()
+	l.WatchAndHandle()
+
+	// If we reach here without panic, the test passes
+	// The method should log a warning but not crash
+}

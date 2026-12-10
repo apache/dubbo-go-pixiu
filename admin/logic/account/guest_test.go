@@ -22,6 +22,7 @@ import (
 )
 
 import (
+	"github.com/apache/dubbo-go-pixiu/admin/dao"
 	"github.com/apache/dubbo-go-pixiu/admin/utils"
 )
 
@@ -37,7 +38,7 @@ func (d *bootstrapGuestDao) EnsureDefaultAdmin(username, password string) error 
 	return nil
 }
 func (d *bootstrapGuestDao) Register(string, string) error { return nil }
-func (d *bootstrapGuestDao) CheckLogin()                   {}
+func (d *bootstrapGuestDao) CheckLogin() error             { return dao.ErrSessionValidationNotImplemented }
 
 func TestEnsureDefaultAdminUsesBootstrapCredentials(t *testing.T) {
 	previous := guestDao

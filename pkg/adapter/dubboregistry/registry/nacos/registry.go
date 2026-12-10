@@ -18,6 +18,10 @@
 package nacos
 
 import (
+	"sync"
+)
+
+import (
 	"github.com/nacos-group/nacos-sdk-go/v2/clients"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
 	nacosConstant "github.com/nacos-group/nacos-sdk-go/v2/common/constant"
@@ -43,6 +47,8 @@ type NacosRegistry struct {
 	*baseRegistry.BaseRegistry
 	nacosListeners map[registry.RegisteredType]registry.Listener
 	client         naming_client.INamingClient
+	closeOnce      sync.Once
+	closeErr       error
 }
 
 func (n *NacosRegistry) DoSubscribe() error {
@@ -58,6 +64,15 @@ func (n *NacosRegistry) DoSubscribe() error {
 }
 
 func (n *NacosRegistry) DoUnsubscribe() error {
+	// Closing the SDK client is terminal. Concurrent callers share the cleanup
+	// and receive its result after all listeners and the client have stopped.
+	n.closeOnce.Do(func() {
+		n.closeErr = n.close()
+	})
+	return n.closeErr
+}
+
+func (n *NacosRegistry) close() error {
 	// Release the v2 client's gRPC connection even on partial initialization.
 	if n.client != nil {
 		defer n.client.CloseClient()
