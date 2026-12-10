@@ -43,6 +43,7 @@ import { listenerApi } from '../services/listener-api'
 import { profileApi } from '../services/profile-api'
 import { readSession } from '../services/session'
 import { routeBindingApi } from '../services/route-binding-api'
+import { ConfirmDialog } from '../components/ui/ConfirmDialog'
 import {
   BaseInfoPage,
   ClusterConfigPage,
@@ -126,6 +127,8 @@ function AppContent() {
   const navigate = useNavigate()
   const routeName = routeNameForPath(location.pathname)
   const section = sectionForPath(location.pathname)
+  const [clusterDirty, setClusterDirty] = useState(false)
+  const [pendingDestination, setPendingDestination] = useState<Section | 'logout' | null>(null)
   const openSection = useCallback(
     (nextSection: Section) => {
       const path = sectionPaths[nextSection]
@@ -188,6 +191,14 @@ function AppContent() {
     localStorage.removeItem('pixiu_session')
     window.location.assign('/login')
   }
+  const requestDestination = (destination: Section | 'logout') => {
+    if (section === 'Clusters' && clusterDirty && destination !== section) {
+      setPendingDestination(destination)
+      return
+    }
+    if (destination === 'logout') void logout()
+    else openSection(destination)
+  }
   const sidebarToggleLabel = sidebarCollapsed
     ? language === 'zh'
       ? '展开侧边栏'
@@ -207,7 +218,7 @@ function AppContent() {
           language={language}
           tx={tx}
           counts={counts}
-          onRoutes={() => openSection('API routes')}
+          onRoutes={() => requestDestination('API routes')}
         />
       )
     }
@@ -221,7 +232,7 @@ function AppContent() {
           onCountChange={updateResourceCount}
         />
       ),
-      Clusters: <ClusterConfigPage locale={locale} />,
+      Clusters: <ClusterConfigPage locale={locale} onDirtyChange={setClusterDirty} />,
       Listeners: <ListenerConfigPage locale={locale} />,
       'Plugin groups': <PluginGroupConfigPage locale={locale} />,
       'Rate limiting': <RateLimitPage locale={locale} />,
@@ -239,6 +250,7 @@ function AppContent() {
     routeName,
     openRoute,
     openSection,
+    clusterDirty,
   ])
   return (
     <div
@@ -256,7 +268,7 @@ function AppContent() {
           {nav.map(([label, Icon]) => (
             <button
               className={section === label ? 'nav-item active' : 'nav-item'}
-              onClick={() => openSection(label)}
+              onClick={() => requestDestination(label)}
               key={label}
               title={sidebarCollapsed ? tx(label) : undefined}
               aria-label={tx(label)}
@@ -270,7 +282,7 @@ function AppContent() {
         <div className="sidebar-bottom">
           <button
             className={section === 'Account' ? 'nav-item active' : 'nav-item'}
-            onClick={() => openSection('Account')}
+            onClick={() => requestDestination('Account')}
             title={sidebarCollapsed ? tx('Account') : undefined}
             aria-label={tx('Account')}
           >
@@ -279,7 +291,7 @@ function AppContent() {
           </button>
           <button
             className={section === 'Settings' ? 'nav-item active' : 'nav-item'}
-            onClick={() => openSection('Settings')}
+            onClick={() => requestDestination('Settings')}
             title={sidebarCollapsed ? tx('Settings') : undefined}
             aria-label={tx('Settings')}
           >
@@ -296,7 +308,7 @@ function AppContent() {
           </button>
           <button
             className="user user-action"
-            onClick={() => void logout()}
+            onClick={() => requestDestination('logout')}
             title={
               sidebarCollapsed
                 ? language === 'zh'
@@ -357,6 +369,27 @@ function AppContent() {
         </header>
         <div className="content">{content}</div>
       </main>
+      <ConfirmDialog
+        open={pendingDestination !== null}
+        title={
+          language === 'zh' ? '放弃集群草稿的未保存改动？' : 'Discard unsaved Cluster changes?'
+        }
+        description={
+          language === 'zh'
+            ? '离开后，这些改动不会保留。'
+            : 'These changes will be lost when you leave.'
+        }
+        confirmLabel={language === 'zh' ? '放弃并离开' : 'Discard and leave'}
+        cancelLabel={language === 'zh' ? '继续编辑' : 'Keep editing'}
+        onCancel={() => setPendingDestination(null)}
+        onConfirm={() => {
+          const destination = pendingDestination
+          setPendingDestination(null)
+          setClusterDirty(false)
+          if (destination === 'logout') void logout()
+          else if (destination) openSection(destination)
+        }}
+      />
     </div>
   )
 }
