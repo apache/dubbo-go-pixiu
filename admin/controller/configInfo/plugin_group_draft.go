@@ -30,13 +30,15 @@ import (
 )
 
 import (
-	adminconfig "github.com/apache/dubbo-go-pixiu/admin/config"
-	"github.com/apache/dubbo-go-pixiu/admin/logic"
-	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
-
 	"github.com/gin-gonic/gin"
 
 	"gopkg.in/yaml.v3"
+)
+
+import (
+	adminconfig "github.com/apache/dubbo-go-pixiu/admin/config"
+	"github.com/apache/dubbo-go-pixiu/admin/logic"
+	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
 )
 
 type pluginGroupDraftService interface {

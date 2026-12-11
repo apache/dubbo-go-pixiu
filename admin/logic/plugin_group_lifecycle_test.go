@@ -24,12 +24,14 @@ import (
 )
 
 import (
-	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
-	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
-
 	"github.com/stretchr/testify/require"
 
 	"gopkg.in/yaml.v3"
+)
+
+import (
+	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
+	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
 )
 
 func runtimePluginGroupAt(t *testing.T, kv *fakeRouteBindingKV, key string) schema.PluginGroup {

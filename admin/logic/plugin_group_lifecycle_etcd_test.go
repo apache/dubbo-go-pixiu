@@ -27,9 +27,6 @@ import (
 )
 
 import (
-	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
-	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
-
 	"github.com/stretchr/testify/require"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -37,6 +34,11 @@ import (
 	"go.etcd.io/etcd/server/v3/embed"
 
 	"gopkg.in/yaml.v3"
+)
+
+import (
+	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
+	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
 )
 
 func TestPluginGroupTransactionsStayBoundedInRealEtcd(t *testing.T) {

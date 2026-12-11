@@ -32,10 +32,12 @@ import (
 )
 
 import (
+	clientv3 "go.etcd.io/etcd/client/v3"
+)
+
+import (
 	adminconfig "github.com/apache/dubbo-go-pixiu/admin/config"
 	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
-
-	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 const pluginGroupDraftSegment = "unpublished/plugin-group-drafts"
