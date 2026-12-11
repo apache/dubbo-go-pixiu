@@ -27,7 +27,6 @@ import (
 
 import (
 	adminconfig "github.com/apache/dubbo-go-pixiu/admin/config"
-	"github.com/apache/dubbo-go-pixiu/admin/logic"
 	"github.com/apache/dubbo-go-pixiu/pkg/logger"
 )
 
@@ -37,11 +36,18 @@ import (
 // @Produce application/json
 // @Success 200 {object} string
 // @Router /config/api/plugin_group/publish [put]
-// BatchReleasePluginGroup publishes the staged PluginGroup configuration.
+// BatchReleasePluginGroup validates and publishes the first staged legacy
+// PluginGroup configuration through the generation-guarded lifecycle store.
 func BatchReleasePluginGroup(c *gin.Context) {
-	if err := logic.BizPublishPluginGroupConfig(); err != nil {
+	store, err := newPluginGroupDraftService()
+	if err != nil {
 		logger.Warnf("Batch Release PluginGroup err, %v", err)
-		c.JSON(http.StatusOK, adminconfig.WithError(err))
+		writePluginGroupDraftError(c, err)
+		return
+	}
+	if err := store.PublishLegacyStaged(c.Request.Context()); err != nil {
+		logger.Warnf("Batch Release PluginGroup err, %v", err)
+		writePluginGroupDraftError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, adminconfig.WithRet("success"))

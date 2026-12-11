@@ -301,6 +301,8 @@ HTTP status convention but may return structured validation details.
 
 ## III. PluginGroup and Plugin Related
 
+PluginGroups store reusable Pixiu HTTP filter chains (`http_filters`) that Listeners can pick from. See also [PluginGroup drafts and lifecycle](#plugingroup-drafts-and-lifecycle) for draft, validation, preview, diff, history, and rollback endpoints.
+
 ### 3.1 Get PluginGroup List
 
 **Request**:
@@ -316,7 +318,7 @@ cache-control: no-cache
 **Request**:
 
 ```http
-GET /config/api/plugin_group/list HTTP/1.1
+GET /config/api/plugin_group/detail?name=security-core HTTP/1.1
 Host: 127.0.0.1:8080
 cache-control: no-cache
 ```
@@ -326,7 +328,7 @@ cache-control: no-cache
 **Request**:
 
 ```http
-POST /config/api/plugin_group/ HTTP/1.1
+POST /config/api/plugin_group HTTP/1.1
 Host: 127.0.0.1:8080
 cache-control: no-cache
 Content-Type: multipart/form-data; boundary=-WebKitFormBoundary7MA4YWxkTrZu0gW
@@ -336,16 +338,14 @@ Content-Type: multipart/form-data; boundary=-WebKitFormBoundary7MA4YWxkTrZu0gW
 
 ```text
 Content-Disposition: form-data; name="content"
-groupName: "group1"
-plugins:
-  - name: "rate limit"
-    version: "0.0.1"
-    priority: 1000
-    externalLookupName: "ExternalPluginRateLimit"
-  - name: "access"
-    version: "0.0.1"
-    priority: 1000
-    externalLookupName: "ExternalPluginAccess"
+name: "security-core"
+description: "CORS and rate limiting filter chain"
+http_filters:
+  - name: "dgp.filter.http.cors"
+    config:
+      allow_origin:
+        - "*"
+  - name: "dgp.filter.http.ratelimit"
 ```
 
 ### 3.4 Modify PluginGroup
@@ -353,7 +353,7 @@ plugins:
 **Request**:
 
 ```http
-PUT /config/api/plugin_group/ HTTP/1.1
+PUT /config/api/plugin_group HTTP/1.1
 Host: 127.0.0.1:8080
 cache-control: no-cache
 Content-Type: multipart/form-data; boundary=-WebKitFormBoundary7MA4YWxkTrZu0gW
@@ -363,16 +363,15 @@ Content-Type: multipart/form-data; boundary=-WebKitFormBoundary7MA4YWxkTrZu0gW
 
 ```text
 Content-Disposition: form-data; name="content"
-groupName: "group1"
-plugins:
-  - name: "rate limit"
-    version: "0.0.2"
-    priority: 1000
-    externalLookupName: "ExternalPluginRateLimit"
-  - name: "access"
-    version: "0.0.1"
-    priority: 1000
-    externalLookupName: "ExternalPluginAccess"
+name: "security-core"
+description: "CORS, rate limiting, and OPA authorization"
+http_filters:
+  - name: "dgp.filter.http.cors"
+    config:
+      allow_origin:
+        - "*"
+  - name: "dgp.filter.http.ratelimit"
+  - name: "dgp.filter.http.opa"
 ```
 
 ### 3.5 Delete PluginGroup
@@ -380,7 +379,7 @@ plugins:
 **Request**:
 
 ```http
-DELETE /config/api/plugin_group/?name=group1 HTTP/1.1
+DELETE /config/api/plugin_group?name=security-core HTTP/1.1
 Host: 127.0.0.1:8080
 cache-control: no-cache
 ```
@@ -395,7 +394,7 @@ Host: 127.0.0.1:8080
 cache-control: no-cache
 ```
 
-This legacy endpoint publishes the staged PluginGroup configuration to the published namespace. It is independent of API route publication.
+When called with `?id=<draftId>&expectedRevision=<revision>`, this endpoint atomically publishes a PluginGroup draft. When called without draft parameters, it preserves the legacy batch publication of staged PluginGroup configuration.
 
 ## IV. OPA Policy
 
@@ -558,3 +557,53 @@ from the same runtime Cluster can query and roll back those revisions. Preview
 and validate check runtime name availability; an optional `id=<draftId>` lets
 an existing Cluster keep its own name. Publish checks uniqueness again in its
 transaction. Runtime application still follows xDS propagation.
+
+## PluginGroup drafts and lifecycle
+
+PluginGroups store reusable Pixiu HTTP filter chains (`http_filters`, using the
+same `name` and xDS `structpb`-compatible `config` format as Listener
+`httpFilters`) so Listeners can pick individual filters or import an entire
+group into their filter chain.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/config/api/plugin_group/schema` | Return an array containing only the AdminPluginGroup schema (including built-in HTTP filter suggestions) |
+| GET | `/config/api/plugin_group/list` | List all published PluginGroups sorted by name |
+| GET | `/config/api/plugin_group/detail?name=<name>` | Read persisted YAML for one published PluginGroup |
+| POST | `/config/api/plugin_group` | Validate and create a published PluginGroup directly |
+| PUT | `/config/api/plugin_group` | Validate and replace a published PluginGroup directly |
+| DELETE | `/config/api/plugin_group?name=<name>` | Delete a published PluginGroup by name |
+| POST | `/config/api/plugin_group/draft` | Create a draft from an AdminPluginGroup JSON/YAML object, including an incomplete one |
+| POST | `/config/api/plugin_group/draft?sourceName=security-core` | Seed a draft from published PluginGroup `security-core`; no request body |
+| PUT | `/config/api/plugin_group/draft?id=<draftId>&expectedRevision=<revision>` | Replace a draft if its etcd revision still matches |
+| GET | `/config/api/plugin_group/draft/detail?id=<draftId>` | Read one draft |
+| GET | `/config/api/plugin_group/draft/list` | List drafts |
+| POST | `/config/api/plugin_group/validate` | Strictly validate schema, xDS filter config compatibility, and name uniqueness without saving |
+| POST | `/config/api/plugin_group/preview` | Validate and return persisted PluginGroup YAML (`http_filters`) |
+| GET | `/config/api/plugin_group/status?id=<draftId>` | Read draft and linked published revisions and dirty state |
+| GET | `/config/api/plugin_group/diff?id=<draftId>` | Compare draft fields with its linked published PluginGroup |
+| PUT | `/config/api/plugin_group/publish?id=<draftId>&expectedRevision=<revision>` | Atomically publish the validated draft to `<root>/pluginGroup/<name>` (omitting `id`/`expectedRevision` preserves legacy batch release) |
+| GET | `/config/api/plugin_group/history?id=<draftId>` | List immutable published revisions for the draft's PluginGroup, oldest first |
+| PUT | `/config/api/plugin_group/rollback?id=<draftId>&revision=<historyRevision>&expectedRevision=<draftRevision>` | Restore and publish a historical object if the current draft revision matches |
+| DELETE | `/config/api/plugin_group/draft?id=<draftId>&expectedRevision=<revision>` | Remove only the draft; leave the published PluginGroup intact |
+
+Updates require a positive `expectedRevision`, which may also be passed in
+`If-Match` or in a JSON wrapper `{ "object": <AdminPluginGroup>, "expectedRevision": 7 }`.
+Conflicts return code `10003`; validation failures return code `10002` with
+field paths in `data.issues`. Published PluginGroups are stored under
+`<root>/pluginGroup/<name>` and immutable history under
+`<root>/history/plugin-groups/<name>/<rev>`, serialized with
+`<root>/unpublished/plugin-group-generation`.
+
+**Legacy migration note**: Pre-existing published entries written in the old
+Go-plugin YAML format (`groupName` / `plugins` / `externalLookupName` without
+`http_filters`) are explicitly marked with `"legacyFormat": true` in
+`GET /config/api/plugin_group/list` while preserving their raw YAML in
+`GET /config/api/plugin_group/detail`. Migrate a legacy entry by overwriting it
+with a valid `http_filters` chain via `PUT /config/api/plugin_group` or by
+seeding a draft with `POST /config/api/plugin_group/draft?sourceName=<name>`,
+populating `spec.httpFilters`, and publishing it (or remove obsolete entries
+with `DELETE /config/api/plugin_group?name=<name>`). Legacy staged batch
+releases (`PUT /config/api/plugin_group/publish` without draft parameters)
+likewise validate against the `http_filters` schema and advance
+`<root>/unpublished/plugin-group-generation`.

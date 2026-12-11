@@ -29,3 +29,37 @@ func TestPluginGroupPublishRouteRegistered(t *testing.T) {
 	}
 	t.Fatal("PUT /config/api/plugin_group/publish is not registered")
 }
+
+func TestPluginGroupDraftAndCRUDRoutesRegistered(t *testing.T) {
+	want := map[string]bool{
+		"GET /config/api/plugin_group/list":         false,
+		"GET /config/api/plugin_group/detail":       false,
+		"POST /config/api/plugin_group":             false,
+		"PUT /config/api/plugin_group":              false,
+		"DELETE /config/api/plugin_group":           false,
+		"GET /config/api/plugin_group/schema":       false,
+		"GET /config/api/plugin_group/draft/list":   false,
+		"GET /config/api/plugin_group/draft/detail": false,
+		"POST /config/api/plugin_group/draft":       false,
+		"PUT /config/api/plugin_group/draft":        false,
+		"POST /config/api/plugin_group/validate":    false,
+		"POST /config/api/plugin_group/preview":     false,
+		"GET /config/api/plugin_group/status":       false,
+		"GET /config/api/plugin_group/diff":         false,
+		"PUT /config/api/plugin_group/publish":      false,
+		"GET /config/api/plugin_group/history":      false,
+		"PUT /config/api/plugin_group/rollback":     false,
+		"DELETE /config/api/plugin_group/draft":     false,
+	}
+	for _, route := range Routers().Routes() {
+		key := route.Method + " " + route.Path
+		if _, exists := want[key]; exists {
+			want[key] = true
+		}
+	}
+	for key, registered := range want {
+		if !registered {
+			t.Errorf("route %s is not registered", key)
+		}
+	}
+}
