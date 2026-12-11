@@ -273,10 +273,10 @@ func AdminListenerFromLegacy(listener legacyconfig.Listener) AdminObject {
 	}
 }
 
-// DecodeLegacyListenerYAML decodes a single legacy runtime Listener YAML
+// decodeLegacyListenerYAML decodes a single legacy runtime Listener YAML
 // document into AdminListener form data. Unknown fields fail instead of being
 // silently dropped.
-func DecodeLegacyListenerYAML(data []byte) (AdminObject, error) {
+func decodeLegacyListenerYAML(data []byte) (AdminObject, error) {
 	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
 	decoder.KnownFields(true)
 	var listener legacyconfig.Listener

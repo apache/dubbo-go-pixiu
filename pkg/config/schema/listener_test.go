@@ -210,7 +210,7 @@ http_filters:
         address: 127.0.0.1:2379
         api_config_path: /pixiu/config/api
 `)
-	object, err := DecodeLegacyListenerYAML(input)
+	object, err := decodeLegacyListenerYAML(input)
 	require.NoError(t, err)
 	compiled, err := CompileAdminListener(registry, object)
 	require.NoError(t, err)
@@ -221,13 +221,13 @@ http_filters:
 
 	preview, err := compiled.PreviewYAML()
 	require.NoError(t, err)
-	previewObject, err := DecodeLegacyListenerYAML(preview)
+	previewObject, err := decodeLegacyListenerYAML(preview)
 	require.NoError(t, err)
 	require.Equal(t, object, previewObject)
 	require.Equal(t, compiled.Source, previewObject)
 
 	// Invalid legacy status code stays representable as a draft, then fails compile.
-	invalidLegacy, err := DecodeLegacyListenerYAML([]byte(`name: bad-code
+	invalidLegacy, err := decodeLegacyListenerYAML([]byte(`name: bad-code
 address:
   socket-address:
     address: 127.0.0.1
@@ -246,11 +246,11 @@ route_config:
 	require.ErrorAs(t, err, &issues)
 	require.NotEmpty(t, findIssueMessage(issues, "spec.routes[0].route.clusterNotFoundResponseCode", "minimum"))
 
-	_, err = DecodeLegacyListenerYAML(append(input, []byte("unexpected: value\n")...))
+	_, err = decodeLegacyListenerYAML(append(input, []byte("unexpected: value\n")...))
 	require.ErrorContains(t, err, "unexpected")
-	_, err = DecodeLegacyListenerYAML([]byte("name: one\n---\nname: two\n"))
+	_, err = decodeLegacyListenerYAML([]byte("name: one\n---\nname: two\n"))
 	require.ErrorContains(t, err, "one document")
-	_, err = DecodeLegacyListenerYAML([]byte("name: one\n---\nname: ["))
+	_, err = decodeLegacyListenerYAML([]byte("name: one\n---\nname: ["))
 	require.ErrorContains(t, err, "decode legacy Listener YAML")
 }
 
