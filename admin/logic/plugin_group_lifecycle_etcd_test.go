@@ -27,6 +27,9 @@ import (
 )
 
 import (
+	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
+	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
+
 	"github.com/stretchr/testify/require"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -34,11 +37,6 @@ import (
 	"go.etcd.io/etcd/server/v3/embed"
 
 	"gopkg.in/yaml.v3"
-)
-
-import (
-	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
-	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
 )
 
 func TestPluginGroupTransactionsStayBoundedInRealEtcd(t *testing.T) {
@@ -109,4 +107,27 @@ func TestPluginGroupTransactionsStayBoundedInRealEtcd(t *testing.T) {
 		conflict = two
 	}
 	require.True(t, errors.Is(conflict, ErrPluginGroupPublishConflict) || errors.Is(conflict, ErrPluginGroupNameConflict), "unexpected error: %v", conflict)
+
+	// Legacy staged release and draft publish for the same name serialize on plugin-group-generation.
+	stagedYAML := "name: race-legacy-group\nhttp_filters:\n  - name: dgp.filter.http.cors\n"
+	_, err = client.Put(ctx, store.legacyStagedPrefix()+"race-legacy-group", stagedYAML)
+	require.NoError(t, err)
+	raceDraft, err := store.CreateDraft(ctx, testPluginGroupObject("race-legacy-group", "draft", constant.HTTPRateLimitFilter))
+	require.NoError(t, err)
+
+	raceResults := make(chan error, 2)
+	go func() {
+		raceResults <- store.PublishLegacyStaged(ctx)
+	}()
+	go func() {
+		_, publishErr := store.Publish(ctx, raceDraft.ID, raceDraft.Revision)
+		raceResults <- publishErr
+	}()
+	r1, r2 := <-raceResults, <-raceResults
+	require.True(t, (r1 == nil) != (r2 == nil), "exactly one of legacy staged publish and draft publish must succeed: %v, %v", r1, r2)
+	raceErr := r1
+	if raceErr == nil {
+		raceErr = r2
+	}
+	require.True(t, errors.Is(raceErr, ErrPluginGroupPublishConflict) || errors.Is(raceErr, ErrPluginGroupNameConflict), "unexpected error: %v", raceErr)
 }

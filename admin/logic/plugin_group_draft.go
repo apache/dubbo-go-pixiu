@@ -32,14 +32,10 @@ import (
 )
 
 import (
-	clientv3 "go.etcd.io/etcd/client/v3"
-
-	"gopkg.in/yaml.v3"
-)
-
-import (
 	adminconfig "github.com/apache/dubbo-go-pixiu/admin/config"
 	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 const pluginGroupDraftSegment = "unpublished/plugin-group-drafts"
@@ -158,6 +154,10 @@ func (s *PluginGroupDraftStore) runtimePrefix() string {
 	return s.root + "/" + PluginGroup + "/"
 }
 
+func (s *PluginGroupDraftStore) legacyStagedPrefix() string {
+	return s.root + "/unpublished/" + PluginGroup + "/"
+}
+
 // CreateDraft stores an object without business validation. Incomplete drafts
 // are allowed in storage; Validate/Preview/Publish enforce full schema rules.
 func (s *PluginGroupDraftStore) CreateDraft(ctx context.Context, object schema.AdminObject) (PluginGroupDraft, error) {
@@ -181,9 +181,9 @@ func (s *PluginGroupDraftStore) CreateFromPublished(ctx context.Context, sourceN
 		return PluginGroupDraft{}, fmt.Errorf("%w: %s", ErrPluginGroupRuntimeNotFound, sourceName)
 	}
 	return s.create(ctx, pluginGroupDraftRecord{
-		Object:       schema.AdminPluginGroupFromPersisted(published),
+		Object:       schema.AdminPluginGroupFromPersisted(published.PluginGroup),
 		SourceName:   sourceName,
-		SourceDigest: pluginGroupDigest(published),
+		SourceDigest: pluginGroupDigest(published.PluginGroup),
 	})
 }
 
@@ -316,23 +316,17 @@ func (s *PluginGroupDraftStore) ListDrafts(ctx context.Context) ([]PluginGroupDr
 	return result, nil
 }
 
-func (s *PluginGroupDraftStore) getPublished(ctx context.Context, sourceName string) (schema.PluginGroup, int64, bool, error) {
+func (s *PluginGroupDraftStore) getPublished(ctx context.Context, sourceName string) (PublishedPluginGroup, int64, bool, error) {
 	response, err := s.kv.Get(routeBindingContext(ctx), s.runtimeKey(sourceName))
 	if err != nil {
-		return schema.PluginGroup{}, 0, false, fmt.Errorf("get published plugin group %q: %w", sourceName, err)
+		return PublishedPluginGroup{}, 0, false, fmt.Errorf("get published plugin group %q: %w", sourceName, err)
 	}
 	if len(response.Kvs) == 0 {
-		return schema.PluginGroup{}, 0, false, nil
+		return PublishedPluginGroup{}, 0, false, nil
 	}
-	var group schema.PluginGroup
-	if err := yaml.Unmarshal(response.Kvs[0].Value, &group); err != nil {
-		return schema.PluginGroup{}, 0, false, fmt.Errorf("decode published plugin group %q: %w", sourceName, err)
-	}
-	if group.Name == "" {
-		group.Name = sourceName
-	}
-	if group.HTTPFilters == nil {
-		group.HTTPFilters = []schema.PluginGroupFilter{}
+	group, err := decodePublishedPluginGroup(sourceName, response.Kvs[0].Value)
+	if err != nil {
+		return PublishedPluginGroup{}, 0, false, err
 	}
 	return group, response.Kvs[0].ModRevision, true, nil
 }
@@ -359,7 +353,7 @@ func (s *PluginGroupDraftStore) Status(ctx context.Context, id string) (PluginGr
 	status.PublishedExists = exists
 	status.PublishedRevision = revision
 	if exists {
-		status.Dirty = !pluginGroupObjectsEqual(schema.AdminPluginGroupFromPersisted(published), draft.Object)
+		status.Dirty = !pluginGroupObjectsEqual(schema.AdminPluginGroupFromPersisted(published.PluginGroup), draft.Object)
 	}
 	return status, nil
 }
@@ -376,7 +370,7 @@ func (s *PluginGroupDraftStore) Diff(ctx context.Context, id string) (PluginGrou
 			return PluginGroupDraftDiff{}, err
 		}
 		if exists {
-			object := schema.AdminPluginGroupFromPersisted(group)
+			object := schema.AdminPluginGroupFromPersisted(group.PluginGroup)
 			published = &object
 		}
 	}

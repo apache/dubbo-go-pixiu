@@ -30,15 +30,13 @@ import (
 )
 
 import (
-	"github.com/gin-gonic/gin"
-
-	"gopkg.in/yaml.v3"
-)
-
-import (
 	adminconfig "github.com/apache/dubbo-go-pixiu/admin/config"
 	"github.com/apache/dubbo-go-pixiu/admin/logic"
 	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
+
+	"github.com/gin-gonic/gin"
+
+	"gopkg.in/yaml.v3"
 )
 
 type pluginGroupDraftService interface {
@@ -54,16 +52,19 @@ type pluginGroupDraftService interface {
 	History(context.Context, string) ([]logic.PluginGroupHistoryEntry, error)
 	Rollback(context.Context, string, int64, int64) (logic.PluginGroupPublishResult, error)
 	DeleteDraft(context.Context, string, int64) error
-	ListPublished(context.Context) ([]schema.PluginGroup, error)
+	ListPublished(context.Context) ([]logic.PublishedPluginGroup, error)
 	GetPublishedYAML(context.Context, string) (string, error)
 	CreatePublished(context.Context, schema.AdminObject) (schema.PluginGroup, error)
 	UpdatePublished(context.Context, schema.AdminObject) (schema.PluginGroup, error)
 	DeletePublished(context.Context, string) error
+	PublishLegacyStaged(context.Context) error
 }
 
 var (
 	newPluginGroupDraftService             = func() (pluginGroupDraftService, error) { return logic.NewAdminPluginGroupDraftStore() }
 	errPluginGroupExpectedRevisionRequired = errors.New("positive expectedRevision is required")
+	errPluginGroupRequestTooLarge          = errors.New("plugin group request exceeds size limit")
+	errPluginGroupRequestEmpty             = errors.New("plugin group request body is empty")
 )
 
 type pluginGroupDraftRequest struct {
@@ -469,9 +470,12 @@ func resolvePluginGroupExpectedRevision(c *gin.Context, bodyRevision int64) (int
 // decodePluginGroupDirectRequest accepts either AdminPluginGroup objects or
 // persisted PluginGroup YAML (used by form-encoded YAML editors).
 func decodePluginGroupDirectRequest(c *gin.Context) (schema.AdminObject, int64, error) {
-	if content := c.PostForm("content"); strings.TrimSpace(content) != "" {
-		object, err := decodeFlexiblePluginGroupYAML([]byte(content))
-		return object, 0, err
+	if content, isForm, err := readPluginGroupFormContent(c); isForm {
+		if err != nil {
+			return schema.AdminObject{}, 0, err
+		}
+		object, decodeErr := decodeFlexiblePluginGroupYAML([]byte(content))
+		return object, 0, decodeErr
 	}
 	body, err := readBoundedPluginGroupBody(c)
 	if err != nil {
@@ -507,9 +511,12 @@ func decodeFlexiblePluginGroupYAML(data []byte) (schema.AdminObject, error) {
 }
 
 func decodePluginGroupDraftRequest(c *gin.Context) (schema.AdminObject, int64, error) {
-	if content := c.PostForm("content"); strings.TrimSpace(content) != "" {
-		object, err := decodePluginGroupObjectYAML([]byte(content))
-		return object, 0, err
+	if content, isForm, err := readPluginGroupFormContent(c); isForm {
+		if err != nil {
+			return schema.AdminObject{}, 0, err
+		}
+		object, decodeErr := decodePluginGroupObjectYAML([]byte(content))
+		return object, 0, decodeErr
 	}
 	body, err := readBoundedPluginGroupBody(c)
 	if err != nil {
@@ -525,20 +532,49 @@ func decodePluginGroupDraftRequest(c *gin.Context) (schema.AdminObject, int64, e
 	return object, 0, nil
 }
 
+func readPluginGroupFormContent(c *gin.Context) (string, bool, error) {
+	if c.Request.Body == nil {
+		return "", false, nil
+	}
+	contentType := strings.ToLower(c.ContentType())
+	if contentType != "application/x-www-form-urlencoded" && contentType != "multipart/form-data" {
+		return "", false, nil
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxRouteBindingRequestBytes)
+	var err error
+	if contentType == "multipart/form-data" {
+		err = c.Request.ParseMultipartForm(maxRouteBindingRequestBytes)
+	} else {
+		err = c.Request.ParseForm()
+	}
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return "", true, errPluginGroupRequestTooLarge
+		}
+		return "", true, fmt.Errorf("parse plugin group form request: %w", err)
+	}
+	content := c.Request.PostForm.Get("content")
+	if strings.TrimSpace(content) == "" {
+		return "", true, errPluginGroupRequestEmpty
+	}
+	return content, true, nil
+}
+
 func readBoundedPluginGroupBody(c *gin.Context) ([]byte, error) {
 	if c.Request.Body == nil {
-		return nil, errors.New("plugin group request body is empty")
+		return nil, errPluginGroupRequestEmpty
 	}
 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxRouteBindingRequestBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read plugin group request: %w", err)
 	}
 	if len(body) > maxRouteBindingRequestBytes {
-		return nil, errors.New("plugin group request exceeds size limit")
+		return nil, errPluginGroupRequestTooLarge
 	}
 	body = bytes.TrimSpace(body)
 	if len(body) == 0 {
-		return nil, errors.New("plugin group request body is empty")
+		return nil, errPluginGroupRequestEmpty
 	}
 	return body, nil
 }
@@ -613,7 +649,9 @@ func pluginGroupExpectedRevision(c *gin.Context) (int64, error) {
 }
 
 func writePluginGroupDraftError(c *gin.Context, err error) {
-	if errors.Is(err, logic.ErrPluginGroupDraftConflict) || errors.Is(err, logic.ErrPluginGroupPublishConflict) {
+	if errors.Is(err, logic.ErrPluginGroupDraftConflict) ||
+		errors.Is(err, logic.ErrPluginGroupPublishConflict) ||
+		errors.Is(err, logic.ErrPluginGroupNameConflict) {
 		c.JSON(http.StatusOK, adminconfig.RetData{Code: adminconfig.RETRY, Data: err.Error()})
 		return
 	}
@@ -622,6 +660,20 @@ func writePluginGroupDraftError(c *gin.Context, err error) {
 		c.JSON(http.StatusOK, adminconfig.RetData{
 			Code: adminconfig.ERR,
 			Data: pluginGroupErrorResponse{Message: err.Error(), Issues: []schema.ValidationIssue(issues)},
+		})
+		return
+	}
+	if errors.Is(err, logic.ErrPluginGroupNameImmutable) {
+		c.JSON(http.StatusOK, adminconfig.RetData{
+			Code: adminconfig.ERR,
+			Data: pluginGroupErrorResponse{
+				Message: err.Error(),
+				Issues: []schema.ValidationIssue{{
+					Path:    "metadata.name",
+					Code:    "immutable",
+					Message: err.Error(),
+				}},
+			},
 		})
 		return
 	}

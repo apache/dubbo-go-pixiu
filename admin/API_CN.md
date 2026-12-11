@@ -535,3 +535,5 @@ PluginGroup 用于维护可复用的 Pixiu HTTP Filter 插件组合（`http_filt
 | DELETE | `/config/api/plugin_group/draft?id=<draftId>&expectedRevision=<revision>` | 只删除草稿，保留已发布 PluginGroup |
 
 更新时必须提供正数 `expectedRevision`，也可通过 `If-Match` 或 JSON 包装对象 `{ "object": <AdminPluginGroup>, "expectedRevision": 7 }` 传递。并发冲突返回 `10003`；校验失败返回 `10002`，字段路径位于 `data.issues`。已发布配置存于 `<root>/pluginGroup/<name>`，历史快照存于 `<root>/history/plugin-groups/<name>/<rev>`，通过 `<root>/unpublished/plugin-group-generation` 串行化并发写入。
+
+**旧格式升级迁移说明**：升级前按旧 Go 插件模型（包含 `groupName` / `plugins` / `externalLookupName` 且不含 `http_filters`）写入的已发布配置，会在 `GET /config/api/plugin_group/list` 中显式标记 `"legacyFormat": true`，同时 `GET /config/api/plugin_group/detail` 仍保留其原始 YAML。可通过 `PUT /config/api/plugin_group` 直接提交新的 `http_filters` 覆盖迁移，或通过 `POST /config/api/plugin_group/draft?sourceName=<name>` 生成草稿并补充 `spec.httpFilters` 后发布迁移（废弃条目也可直接 `DELETE /config/api/plugin_group?name=<name>` 删除）。无参数的旧批量发布接口 `PUT /config/api/plugin_group/publish` 同样会按 `http_filters` Schema 校验并通过 `<root>/unpublished/plugin-group-generation` 原子推进版本号。

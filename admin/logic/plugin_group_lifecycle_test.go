@@ -19,18 +19,17 @@ package logic
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
-)
-
-import (
-	"github.com/stretchr/testify/require"
-
-	"gopkg.in/yaml.v3"
 )
 
 import (
 	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
 	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
+
+	"github.com/stretchr/testify/require"
+
+	"gopkg.in/yaml.v3"
 )
 
 func runtimePluginGroupAt(t *testing.T, kv *fakeRouteBindingKV, key string) schema.PluginGroup {
@@ -114,14 +113,42 @@ func TestPluginGroupPublishConflictsDirectCRUDAndRollbackRestore(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "edge-auth", created.Name)
 
-	// Legacy entries without http_filters decode with a non-nil empty slice for JSON safety.
-	kv.fakePut(store.runtimeKey("legacy-empty"), []byte("groupName: legacy-empty\n"))
+	// Legacy entries without http_filters are explicitly flagged with LegacyFormat
+	// and keep a non-nil empty http_filters slice for JSON safety.
+	legacyRaw := []byte("groupName: legacy-empty\nplugins:\n  - name: rate limit\n    externalLookupName: ExternalPluginRateLimit\n")
+	kv.fakePut(store.runtimeKey("legacy-empty"), legacyRaw)
 	listedWithLegacy, err := store.ListPublished(ctx)
 	require.NoError(t, err)
 	require.Len(t, listedWithLegacy, 2)
+	require.False(t, listedWithLegacy[0].LegacyFormat)
+	require.True(t, listedWithLegacy[1].LegacyFormat)
+	require.Equal(t, "legacy-empty", listedWithLegacy[1].Name)
 	require.NotNil(t, listedWithLegacy[1].HTTPFilters)
 	require.Empty(t, listedWithLegacy[1].HTTPFilters)
+	encodedList, err := json.Marshal(listedWithLegacy)
+	require.NoError(t, err)
+	require.Contains(t, string(encodedList), `"legacyFormat":true`)
+	// Raw YAML remains readable via DetailPluginGroup and can be migrated in-place via UpdatePublished.
+	legacyDetail, err := store.GetPublishedYAML(ctx, "legacy-empty")
+	require.NoError(t, err)
+	require.Contains(t, legacyDetail, "externalLookupName")
+	_, err = store.UpdatePublished(ctx, testPluginGroupObject("legacy-empty", "migrated", constant.HTTPRateLimitFilter))
+	require.NoError(t, err)
+	listedAfterMigrate, err := store.ListPublished(ctx)
+	require.NoError(t, err)
+	require.False(t, listedAfterMigrate[1].LegacyFormat)
+	require.Len(t, listedAfterMigrate[1].HTTPFilters, 1)
 	require.NoError(t, store.DeletePublished(ctx, "legacy-empty"))
+
+	// Legacy entry can also be migrated via the draft lifecycle (CreateFromPublished -> UpdateDraft -> Publish).
+	kv.fakePut(store.runtimeKey("legacy-draft-migrate"), []byte("groupName: legacy-draft-migrate\nplugins:\n  - name: access\n"))
+	legacyDraft, err := store.CreateFromPublished(ctx, "legacy-draft-migrate")
+	require.NoError(t, err)
+	legacyDraft, err = store.UpdateDraft(ctx, legacyDraft.ID, testPluginGroupObject("legacy-draft-migrate", "migrated via draft", constant.HTTPAccessLogFilter), legacyDraft.Revision)
+	require.NoError(t, err)
+	_, err = store.Publish(ctx, legacyDraft.ID, legacyDraft.Revision)
+	require.NoError(t, err)
+	require.NoError(t, store.DeletePublished(ctx, "legacy-draft-migrate"))
 
 	_, err = store.CreatePublished(ctx, testPluginGroupObject("edge-auth", "dup", constant.HTTPAuthOPAFilter))
 	require.ErrorIs(t, err, ErrPluginGroupNameConflict)
@@ -159,6 +186,11 @@ func TestPluginGroupPublishConflictsDirectCRUDAndRollbackRestore(t *testing.T) {
 	require.NoError(t, err)
 	_, err = store.Publish(ctx, renamed.ID, renamed.Revision)
 	require.ErrorIs(t, err, ErrPluginGroupNameImmutable)
+	var immutableIssues schema.ValidationErrors
+	require.ErrorAs(t, err, &immutableIssues)
+	require.Len(t, immutableIssues, 1)
+	require.Equal(t, "metadata.name", immutableIssues[0].Path)
+	require.Equal(t, "immutable", immutableIssues[0].Code)
 
 	require.NoError(t, store.DeletePublished(ctx, "observability"))
 	require.False(t, kv.fakeHasKey(store.runtimeKey("observability")))
@@ -168,4 +200,46 @@ func TestPluginGroupPublishConflictsDirectCRUDAndRollbackRestore(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "observability", restored.RuntimeName)
 	require.True(t, kv.fakeHasKey(store.runtimeKey("observability")))
+}
+
+func TestPluginGroupDirectCRUDCatalogDuplicateAndLegacyStagedPublish(t *testing.T) {
+	store, kv := newTestPluginGroupDraftStore(t)
+	ctx := context.Background()
+
+	// Seed a mismatched published key whose inner document claims name "claimed-name".
+	kv.fakePut(store.runtimeKey("legacy-key"), []byte("name: claimed-name\nhttp_filters:\n  - name: dgp.filter.http.cors\n"))
+
+	// Direct CreatePublished must check the full catalog, not just the destination key.
+	_, err := store.CreatePublished(ctx, testPluginGroupObject("claimed-name", "dup create", constant.HTTPRateLimitFilter))
+	require.ErrorIs(t, err, ErrPluginGroupNameConflict)
+
+	// Direct UpdatePublished also rejects colliding with another entry's inner name.
+	kv.fakePut(store.runtimeKey("claimed-name"), []byte("name: claimed-name\nhttp_filters:\n  - name: dgp.filter.http.cors\n"))
+	_, err = store.UpdatePublished(ctx, testPluginGroupObject("claimed-name", "dup update", constant.HTTPRateLimitFilter))
+	require.ErrorIs(t, err, ErrPluginGroupNameConflict)
+
+	// Legacy staged release validates schema, checks catalog-wide duplicates, and advances generation.
+	require.ErrorContains(t, store.PublishLegacyStaged(ctx), "empty or invalid")
+
+	// Legacy Go-plugin YAML without http_filters is rejected cleanly.
+	kv.fakePut(store.legacyStagedPrefix()+"a-bad", []byte("groupName: old\nplugins:\n  - name: ratelimit\n"))
+	require.Error(t, store.PublishLegacyStaged(ctx))
+
+	// Valid staged document colliding with another key's inner name fails with ErrPluginGroupNameConflict.
+	kv.fakePut(store.legacyStagedPrefix()+"a-bad", []byte("name: claimed-name\nhttp_filters:\n  - name: dgp.filter.http.cors\n"))
+	require.ErrorIs(t, store.PublishLegacyStaged(ctx), ErrPluginGroupNameConflict)
+
+	// Remove colliding key and stage a valid PluginGroup; PublishLegacyStaged writes by name and advances generation.
+	require.NoError(t, store.DeletePublished(ctx, "legacy-key"))
+	require.NoError(t, store.DeletePublished(ctx, "claimed-name"))
+	genBefore, _, err := store.readNumber(ctx, store.lifecycleKey())
+	require.NoError(t, err)
+
+	kv.fakePut(store.legacyStagedPrefix()+"a-bad", []byte("name: staged-security\ndescription: staged v1\nhttp_filters:\n  - name: dgp.filter.http.cors\n"))
+	require.NoError(t, store.PublishLegacyStaged(ctx))
+	require.Equal(t, "staged v1", runtimePluginGroupAt(t, kv, store.runtimeKey("staged-security")).Description)
+
+	genAfter, _, err := store.readNumber(ctx, store.lifecycleKey())
+	require.NoError(t, err)
+	require.Equal(t, genBefore+1, genAfter, "legacy staged publish must advance plugin-group-generation")
 }
