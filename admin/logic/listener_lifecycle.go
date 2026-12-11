@@ -47,6 +47,8 @@ import (
 const (
 	listenerHistorySegment     = "history/listeners"
 	lifecycleGenerationSegment = "unpublished/cluster-generation"
+	listenerNameFieldPath      = "metadata.name"
+	listenerAddressFieldPath   = "spec.address"
 )
 
 var (
@@ -269,7 +271,7 @@ func collectListenerRuntimeIssues(sourceName string, target legacyconfig.Listene
 	var issues []schema.ValidationIssue
 	if sourceName != "" && target.Name != sourceName {
 		issues = append(issues, schema.ValidationIssue{
-			Path:    "metadata.name",
+			Path:    listenerNameFieldPath,
 			Code:    "immutable",
 			Message: fmt.Sprintf("published listener %q cannot be renamed", sourceName),
 		})
@@ -292,15 +294,15 @@ func checkListenerPeerIssues(sourceName string, target legacyconfig.Listener, li
 		if !nameDuplicated && (entry.keyName == targetName || strings.TrimSpace(entry.listener.Name) == targetName) {
 			nameDuplicated = true
 			issues = append(issues, schema.ValidationIssue{
-				Path:    "metadata.name",
+				Path:    listenerNameFieldPath,
 				Code:    "duplicate",
-				Message: "runtime listener name already exists",
+				Message: ErrListenerNameConflict.Error(),
 			})
 		}
 		if !addrDuplicated && listenerAddressesOverlap(entry.listener, target) {
 			addrDuplicated = true
 			issues = append(issues, schema.ValidationIssue{
-				Path:    "spec.address",
+				Path:    listenerAddressFieldPath,
 				Code:    "duplicate",
 				Message: fmt.Sprintf("runtime listener socket address %q overlaps with listener %q (%q)", targetAddr, entry.keyName, listenerSocketKey(entry.listener)),
 			})
@@ -370,7 +372,7 @@ func (s *ListenerDraftStore) publish(ctx context.Context, draft ListenerDraft, o
 func checkListenerPublishGuards(draft ListenerDraft, target legacyconfig.Listener, listeners []listenerRuntimeEntry, clusterNames map[string]struct{}, restoreMissing bool) (*listenerRuntimeEntry, error) {
 	if draft.SourceName != "" && target.Name != draft.SourceName {
 		return nil, newListenerConstraintError(ErrListenerNameImmutable, schema.ValidationIssue{
-			Path:    "metadata.name",
+			Path:    listenerNameFieldPath,
 			Code:    "immutable",
 			Message: fmt.Sprintf("published listener %q cannot be renamed to %q", draft.SourceName, target.Name),
 		})
@@ -400,14 +402,14 @@ func checkListenerPeerConflicts(sourceName string, target legacyconfig.Listener,
 		}
 		if entry.keyName == targetName || strings.TrimSpace(entry.listener.Name) == targetName {
 			return nil, newListenerConstraintError(ErrListenerNameConflict, schema.ValidationIssue{
-				Path:    "metadata.name",
+				Path:    listenerNameFieldPath,
 				Code:    "duplicate",
 				Message: fmt.Sprintf("runtime listener name %q already exists", targetName),
 			})
 		}
 		if listenerAddressesOverlap(entry.listener, target) {
 			return nil, newListenerConstraintError(ErrListenerAddressConflict, schema.ValidationIssue{
-				Path:    "spec.address",
+				Path:    listenerAddressFieldPath,
 				Code:    "duplicate",
 				Message: fmt.Sprintf("runtime listener socket address %q overlaps with listener %q (%q)", targetAddr, entry.keyName, listenerSocketKey(entry.listener)),
 			})
