@@ -558,3 +558,39 @@ from the same runtime Cluster can query and roll back those revisions. Preview
 and validate check runtime name availability; an optional `id=<draftId>` lets
 an existing Cluster keep its own name. Publish checks uniqueness again in its
 transaction. Runtime application still follows xDS propagation.
+
+## Listener drafts and lifecycle
+
+The legacy `/config/api/listener` CRUD endpoints keep their existing request and
+response formats. The draft endpoints use a separate, opaque draft ID, so a
+draft may have an empty `metadata.name` or incomplete `spec`. `sourceName` links
+a draft to an existing runtime Listener key (`<root>/listeners/<name>`).
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/config/api/listener/schema` | Return an array containing only the AdminListener schema |
+| POST | `/config/api/listener/draft` | Create a draft from an AdminListener JSON/YAML object, including an incomplete one |
+| POST | `/config/api/listener/draft?sourceName=http-gateway` | Seed a draft from runtime Listener `http-gateway`; no request body |
+| PUT | `/config/api/listener/draft?id=<draftId>&expectedRevision=<revision>` | Replace a draft if its etcd revision still matches |
+| GET | `/config/api/listener/draft/detail?id=<draftId>` | Read one draft |
+| GET | `/config/api/listener/draft/list` | List drafts |
+| POST | `/config/api/listener/validate` | Strictly validate schema, xDS filter config compatibility, uniqueness, and Cluster references without saving |
+| POST | `/config/api/listener/preview` | Validate and return runtime Listener YAML (`socket-address`, `route_config`, `http_filters`) |
+| GET | `/config/api/listener/status?id=<draftId>` | Read draft and linked runtime revisions and dirty state |
+| GET | `/config/api/listener/diff?id=<draftId>` | Compare draft fields with its linked runtime Listener |
+| PUT | `/config/api/listener/publish?id=<draftId>&expectedRevision=<revision>` | Atomically publish the validated draft to `<root>/listeners/<name>` |
+| GET | `/config/api/listener/history?id=<draftId>` | List immutable published revisions for the draft's runtime Listener, oldest first |
+| PUT | `/config/api/listener/rollback?id=<draftId>&revision=<historyRevision>&expectedRevision=<draftRevision>` | Restore and publish a historical object if the current draft revision matches |
+| DELETE | `/config/api/listener/draft?id=<draftId>&expectedRevision=<revision>` | Remove only the draft; leave the published runtime Listener intact |
+
+Updates require a positive `expectedRevision`, which may also be passed in
+`If-Match` or in a JSON wrapper `{ "object": <AdminListener>, "expectedRevision": 7 }`.
+Conflicts return code `10003`; validation failures return code `10002` with
+field paths in `data.issues`. Listener publish and rollback share the same
+etcd generation guard (`<root>/unpublished/cluster-generation`) as Cluster
+writes and legacy Listener CRUD, ensuring unique Listener names, unique
+`address:port` socket bindings, immutable published Listener names, and strict
+Cluster existence checks whenever `spec.routes` is non-empty (empty `routes`
+remains allowed for `apiconfig`/Dubbo-only listeners). History is keyed by the
+runtime Listener name (`<root>/history/listeners/<name>/<rev>`), so deleting a
+draft preserves history for future drafts seeded from the same Listener.
