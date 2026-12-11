@@ -630,6 +630,106 @@ methods:
 		}
 	}
 	require.True(t, foundPublished, "draft Cluster did not reach the runtime etcd namespace")
+
+	verifyListenerDraftLifecycleE2E(t, ctx, router, token, legacyClient, etcdPath)
+}
+
+func verifyListenerDraftLifecycleE2E(t *testing.T, ctx context.Context, router *gin.Engine, token string, legacyClient *clientv3.Client, etcdPath string) {
+	t.Helper()
+	draftListenerPort := reserveRuntimeE2EPort(t)
+	newListenerPayload := func(clusterName, marker string) []byte {
+		body, err := json.Marshal(map[string]any{
+			"kind":     "AdminListener",
+			"metadata": map[string]any{"name": "draft-listener-e2e"},
+			"spec": map[string]any{
+				"address": map[string]any{"address": "127.0.0.1", "port": draftListenerPort},
+				"routes": []any{
+					map[string]any{
+						"match": map[string]any{"prefix": "/"},
+						"route": map[string]any{"cluster": clusterName, "clusterNotFoundResponseCode": 503},
+					},
+				},
+				"httpFilters": []any{
+					map[string]any{"name": runtimeE2EHTTPFilter, "config": map[string]any{"marker": marker}},
+				},
+			},
+		})
+		require.NoError(t, err)
+		return body
+	}
+
+	// Publishing a Listener referencing an unpublished Cluster must be rejected.
+	badDraft := postListenerDraftJSON(t, router, token, http.MethodPost, "/config/api/listener/draft", newListenerPayload("missing-cluster", "v0"))
+	badPublishReq := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/config/api/listener/publish?id=%s&expectedRevision=%d", badDraft.ID, badDraft.Revision), nil)
+	badPublishReq.Header.Set("token", token)
+	badPublishResp := httptest.NewRecorder()
+	router.ServeHTTP(badPublishResp, badPublishReq)
+	var badPublishResult struct {
+		Code string `json:"code"`
+	}
+	require.NoError(t, json.Unmarshal(badPublishResp.Body.Bytes(), &badPublishResult))
+	require.Equal(t, adminconfig.ERR, badPublishResult.Code)
+
+	// Publish a valid Listener draft targeting draft-runtime-e2e and verify live xDS traffic.
+	created := postListenerDraftJSON(t, router, token, http.MethodPost, "/config/api/listener/draft", newListenerPayload("draft-runtime-e2e", "listener-v1"))
+	firstPublish := putListenerLifecycleJSON(t, router, token, fmt.Sprintf("/config/api/listener/publish?id=%s&expectedRevision=%d", created.ID, created.Revision))
+	draftProxyURL := fmt.Sprintf("http://127.0.0.1:%d/orders", draftListenerPort)
+	requireRuntimeE2EBody(t, draftProxyURL, "one-listener-v1", 10*time.Second)
+
+	// Update draft, republish, and verify live filter chain updates to v2.
+	updated := postListenerDraftJSON(t, router, token, http.MethodPut, fmt.Sprintf("/config/api/listener/draft?id=%s&expectedRevision=%d", created.ID, firstPublish.DraftRevision), newListenerPayload("draft-runtime-e2e", "listener-v2"))
+	secondPublish := putListenerLifecycleJSON(t, router, token, fmt.Sprintf("/config/api/listener/publish?id=%s&expectedRevision=%d", created.ID, updated.Revision))
+	requireRuntimeE2EBody(t, draftProxyURL, "one-listener-v2", 10*time.Second)
+
+	// Rollback to first history revision and verify live traffic reverts to v1.
+	putListenerLifecycleJSON(t, router, token, fmt.Sprintf("/config/api/listener/rollback?id=%s&revision=%d&expectedRevision=%d", created.ID, firstPublish.HistoryRevision, secondPublish.DraftRevision))
+	requireRuntimeE2EBody(t, draftProxyURL, "one-listener-v1", 10*time.Second)
+
+	listenerKV, err := legacyClient.Get(ctx, etcdPath+"/listeners/draft-listener-e2e")
+	require.NoError(t, err)
+	require.Len(t, listenerKV.Kvs, 1, "draft Listener did not reach the runtime etcd namespace")
+}
+
+type listenerDraftE2EResponse struct {
+	ID       string `json:"id"`
+	Revision int64  `json:"revision"`
+}
+
+type listenerPublishE2EResponse struct {
+	DraftRevision   int64 `json:"draftRevision"`
+	HistoryRevision int64 `json:"historyRevision"`
+}
+
+func postListenerDraftJSON(t *testing.T, router *gin.Engine, token, method, target string, body []byte) listenerDraftE2EResponse {
+	t.Helper()
+	req := httptest.NewRequest(method, target, strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("token", token)
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, req)
+	var envelope struct {
+		Code string                   `json:"code"`
+		Data listenerDraftE2EResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &envelope))
+	require.Equal(t, adminconfig.OK, envelope.Code, "response: %s", resp.Body.String())
+	require.NotEmpty(t, envelope.Data.ID)
+	return envelope.Data
+}
+
+func putListenerLifecycleJSON(t *testing.T, router *gin.Engine, token, target string) listenerPublishE2EResponse {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPut, target, nil)
+	req.Header.Set("token", token)
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, req)
+	var envelope struct {
+		Code string                     `json:"code"`
+		Data listenerPublishE2EResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &envelope))
+	require.Equal(t, adminconfig.OK, envelope.Code, "response: %s", resp.Body.String())
+	return envelope.Data
 }
 
 func runtimeE2EEtcdEndpoint(t *testing.T) string {
