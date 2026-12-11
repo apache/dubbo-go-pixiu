@@ -101,10 +101,15 @@ func TestListenerTransactionsStayBoundedAndSerializeWithClustersInRealEtcd(t *te
 	require.NoError(t, err)
 	require.Equal(t, "published-131", published.RuntimeName)
 
-	// Duplicate socket address and missing cluster are rejected.
+	// Duplicate and overlapping wildcard/specific socket addresses and missing cluster are rejected.
 	dupAddr, err := listenerStore.CreateDraft(ctx, testListenerObject("dup-addr", "0.0.0.0", 31131, "seed-cluster-130"))
 	require.NoError(t, err)
 	_, err = listenerStore.Publish(ctx, dupAddr.ID, dupAddr.Revision)
+	require.ErrorIs(t, err, ErrListenerAddressConflict)
+
+	overlapSpecific, err := listenerStore.CreateDraft(ctx, testListenerObject("overlap-specific", "127.0.0.1", 31131, "seed-cluster-130"))
+	require.NoError(t, err)
+	_, err = listenerStore.Publish(ctx, overlapSpecific.ID, overlapSpecific.Revision)
 	require.ErrorIs(t, err, ErrListenerAddressConflict)
 
 	missingRef, err := listenerStore.CreateDraft(ctx, testListenerObject("missing-ref", "0.0.0.0", 31132, "unknown-cluster"))
@@ -112,10 +117,10 @@ func TestListenerTransactionsStayBoundedAndSerializeWithClustersInRealEtcd(t *te
 	_, err = listenerStore.Publish(ctx, missingRef.ID, missingRef.Revision)
 	require.ErrorIs(t, err, ErrListenerClusterNotFound)
 
-	// Concurrent publishes claiming the same socket address serialize on the shared generation guard.
+	// Concurrent publishes claiming overlapping wildcard and specific addresses on the same port serialize cleanly.
 	first, err := listenerStore.CreateDraft(ctx, testListenerObject("concurrent-a", "0.0.0.0", 31200, "seed-cluster-001"))
 	require.NoError(t, err)
-	second, err := listenerStore.CreateDraft(ctx, testListenerObject("concurrent-b", "0.0.0.0", 31200, "seed-cluster-001"))
+	second, err := listenerStore.CreateDraft(ctx, testListenerObject("concurrent-b", "127.0.0.1", 31200, "seed-cluster-001"))
 	require.NoError(t, err)
 	results := make(chan error, 2)
 	for _, candidate := range []ListenerDraft{first, second} {
