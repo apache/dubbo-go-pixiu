@@ -24,11 +24,13 @@ import (
 )
 
 import (
-	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
-
 	"github.com/stretchr/testify/require"
 
 	"gopkg.in/yaml.v3"
+)
+
+import (
+	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
 )
 
 func validAdminPluginGroup() AdminObject {

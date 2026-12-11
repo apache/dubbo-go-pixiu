@@ -25,12 +25,14 @@ import (
 )
 
 import (
-	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
-	"github.com/apache/dubbo-go-pixiu/pkg/common/copyutil"
-
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"gopkg.in/yaml.v3"
+)
+
+import (
+	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
+	"github.com/apache/dubbo-go-pixiu/pkg/common/copyutil"
 )
 
 // PluginGroupFilter represents one HTTP filter entry in a reusable PluginGroup
