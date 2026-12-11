@@ -780,7 +780,7 @@ function RouteParamRow({
   }
 
   return (
-    <div className="route-param-row" key={`${index}-${param.to}`}>
+    <div className="route-param-row">
       <div className="route-param-field">
         <span>{isEnglish ? 'HTTP source' : 'HTTP 来源'}</span>
         <div className="route-param-source-group">
@@ -842,6 +842,34 @@ function RouteParamRow({
   )
 }
 
+let nextParamRowId = 0
+
+function createParamRowKey(): string {
+  nextParamRowId += 1
+  return `route-param-row-${nextParamRowId}`
+}
+
+function useStableRowKeys(count: number) {
+  const [rowKeys, setRowKeys] = useState<string[]>(() =>
+    Array.from({ length: count }, createParamRowKey),
+  )
+
+  let keys = rowKeys
+  if (rowKeys.length < count) {
+    keys = [...rowKeys, ...Array.from({ length: count - rowKeys.length }, createParamRowKey)]
+    setRowKeys(keys)
+  } else if (rowKeys.length > count) {
+    keys = rowKeys.slice(0, count)
+    setRowKeys(keys)
+  }
+
+  const appendKey = () => setRowKeys((current) => [...current, createParamRowKey()])
+  const removeKey = (index: number) =>
+    setRowKeys((current) => current.filter((_, rowIndex) => rowIndex !== index))
+
+  return { keys, appendKey, removeKey }
+}
+
 function RouteParamsCard({
   isEnglish,
   params,
@@ -851,6 +879,23 @@ function RouteParamsCard({
   onUpdate,
   onRemove,
 }: ParamCardProps) {
+  const { keys, appendKey, removeKey } = useStableRowKeys(params.length)
+  const paramRows = params.map((param, index) => ({
+    rowKey: keys[index],
+    param,
+    index,
+  }))
+
+  const handleAdd = () => {
+    appendKey()
+    onAdd()
+  }
+
+  const handleRemove = (index: number) => {
+    removeKey(index)
+    onRemove(index)
+  }
+
   return (
     <section className="panel route-param-panel">
       <div className="panel-head route-param-head">
@@ -862,7 +907,7 @@ function RouteParamsCard({
               : '将 HTTP 参数映射到从 0 开始的 Dubbo 参数位置。'}
           </span>
         </div>
-        <button className="secondary route-add-param" type="button" onClick={onAdd}>
+        <button className="secondary route-add-param" type="button" onClick={handleAdd}>
           <Plus size={14} /> {isEnglish ? 'Add parameter' : '添加参数'}
         </button>
       </div>
@@ -884,16 +929,16 @@ function RouteParamsCard({
               <span>{isEnglish ? 'Dubbo type' : 'Dubbo 类型'}</span>
               <span />
             </div>
-            {params.map((param, index) => (
+            {paramRows.map(({ rowKey, param, index }) => (
               <RouteParamRow
-                key={`${index}-${param.from}`}
+                key={rowKey}
                 isEnglish={isEnglish}
                 param={param}
                 index={index}
                 issueMessage={issueMessage}
                 types={paramTypes}
                 onUpdate={onUpdate}
-                onRemove={onRemove}
+                onRemove={handleRemove}
               />
             ))}
           </>
