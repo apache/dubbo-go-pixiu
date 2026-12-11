@@ -272,6 +272,8 @@ expectedRevision 为可选项；如果提供，可避免删除读取后已被其
 
 ## 三、PluginGroup 和 Plugin 相关
 
+PluginGroup 用于维护可复用的 Pixiu HTTP Filter 插件组（`http_filters`），供 Listener 自由挑选。草稿、校验、预览、Diff、历史与回滚接口详见文末 [PluginGroup 草稿与生命周期](#plugingroup-草稿与生命周期)。
+
 ### 3.1 查看 PluginGroup 列表
 
 **请求**：
@@ -287,7 +289,7 @@ cache-control: no-cache
 **请求**：
 
 ```http
-GET /config/api/plugin_group/list HTTP/1.1
+GET /config/api/plugin_group/detail?name=security-core HTTP/1.1
 Host: 127.0.0.1:8080
 cache-control: no-cache
 ```
@@ -297,7 +299,7 @@ cache-control: no-cache
 **请求**：
 
 ```http
-POST /config/api/plugin_group/ HTTP/1.1
+POST /config/api/plugin_group HTTP/1.1
 Host: 127.0.0.1:8080
 cache-control: no-cache
 Content-Type: multipart/form-data; boundary=-WebKitFormBoundary7MA4YWxkTrZu0gW
@@ -307,16 +309,14 @@ Content-Type: multipart/form-data; boundary=-WebKitFormBoundary7MA4YWxkTrZu0gW
 
 ```text
 Content-Disposition: form-data; name="content"
-groupName: "group1"
-plugins:
-  - name: "rate limit"
-    version: "0.0.1"
-    priority: 1000
-    externalLookupName: "ExternalPluginRateLimit"
-  - name: "access"
-    version: "0.0.1"
-    priority: 1000
-    externalLookupName: "ExternalPluginAccess"
+name: "security-core"
+description: "CORS 与限流插件链"
+http_filters:
+  - name: "dgp.filter.http.cors"
+    config:
+      allow_origin:
+        - "*"
+  - name: "dgp.filter.http.ratelimit"
 ```
 
 ### 3.4 修改 PluginGroup
@@ -324,7 +324,7 @@ plugins:
 **请求**：
 
 ```http
-PUT /config/api/plugin_group/ HTTP/1.1
+PUT /config/api/plugin_group HTTP/1.1
 Host: 127.0.0.1:8080
 cache-control: no-cache
 Content-Type: multipart/form-data; boundary=-WebKitFormBoundary7MA4YWxkTrZu0gW
@@ -334,16 +334,15 @@ Content-Type: multipart/form-data; boundary=-WebKitFormBoundary7MA4YWxkTrZu0gW
 
 ```text
 Content-Disposition: form-data; name="content"
-groupName: "group1"
-plugins:
-  - name: "rate limit"
-    version: "0.0.2"
-    priority: 1000
-    externalLookupName: "ExternalPluginRateLimit"
-  - name: "access"
-    version: "0.0.1"
-    priority: 1000
-    externalLookupName: "ExternalPluginAccess"
+name: "security-core"
+description: "CORS、限流与 OPA 鉴权插件链"
+http_filters:
+  - name: "dgp.filter.http.cors"
+    config:
+      allow_origin:
+        - "*"
+  - name: "dgp.filter.http.ratelimit"
+  - name: "dgp.filter.http.opa"
 ```
 
 ### 3.5 删除 PluginGroup
@@ -351,7 +350,7 @@ plugins:
 **请求**：
 
 ```http
-DELETE /config/api/plugin_group/?name=group1 HTTP/1.1
+DELETE /config/api/plugin_group?name=security-core HTTP/1.1
 Host: 127.0.0.1:8080
 cache-control: no-cache
 ```
@@ -366,7 +365,7 @@ Host: 127.0.0.1:8080
 cache-control: no-cache
 ```
 
-该旧接口将暂存空间中的 PluginGroup 配置发布到已发布空间，与 API 路由发布相互独立。
+携带 `?id=<draftId>&expectedRevision=<revision>` 时执行草稿原子发布；不带草稿参数时保留旧版暂存空间批量发布兼容。
 
 ## 四、OPA 策略
 
@@ -508,3 +507,31 @@ ready 只有在 xDS 端口已监听且至少一个快照成功发布时为 true�
 更新时必须提供正数 `expectedRevision`，也可通过 `If-Match` 或 JSON 包装对象 `{ "object": <AdminCluster>, "expectedRevision": 7 }` 传递。并发冲突返回 `10003`；校验失败返回 `10002`，字段路径位于 `data.issues`。保存、校验、预览、状态、diff 和历史查询不会写 runtime 键；发布和回滚在一次 etcd 事务中更新 runtime、草稿来源、历史和并发标记。已发布 Listener 引用的 Cluster 不允许改名或删除；旧 Cluster/Listener CRUD 也使用同一并发标记。旧接口直接修改后，先前建立的草稿会变为过期；需要删除该草稿，并从当前 runtime Cluster 重新建立草稿后再发布。旧 CRUD 写入不追加生命周期历史。etcd 发布成功后仍需等待 xDS 传播至网关。
 
 发布历史按稳定的 runtime Cluster ID 存储。删除草稿不会删除历史，从同一个已发布 Cluster 重新建立草稿后仍可查询和回滚旧版本。`validate` 和 `preview` 会检查 runtime 名称是否重复；编辑现有 Cluster 时可通过可选的 `id=<draftId>` 参数，让服务端识别它自己的名称。发布事务会再次检查唯一性。
+
+## PluginGroup 草稿与生命周期
+
+PluginGroup 用于维护可复用的 Pixiu HTTP Filter 插件组合（`http_filters`，与 Listener `httpFilters` 使用完全一致的 `name` 与可编码为 xDS `structpb` 的 `config` 格式），供 Listener 按需挑选单个插件或整组导入。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/config/api/plugin_group/schema` | 返回只包含 AdminPluginGroup 的 Schema 数组（附带内置 HTTP Filter 候选名单） |
+| GET | `/config/api/plugin_group/list` | 按名称顺序列出所有已发布 PluginGroup |
+| GET | `/config/api/plugin_group/detail?name=<name>` | 读取单个已发布 PluginGroup 的持久化 YAML |
+| POST | `/config/api/plugin_group` | 校验并直接创建已发布 PluginGroup |
+| PUT | `/config/api/plugin_group` | 校验并直接更新已发布 PluginGroup |
+| DELETE | `/config/api/plugin_group?name=<name>` | 按名称删除已发布 PluginGroup |
+| POST | `/config/api/plugin_group/draft` | 从 AdminPluginGroup JSON/YAML 创建草稿，允许业务校验失败 |
+| POST | `/config/api/plugin_group/draft?sourceName=security-core` | 从已发布 PluginGroup `security-core` 建立草稿；请求体为空 |
+| PUT | `/config/api/plugin_group/draft?id=<draftId>&expectedRevision=<revision>` | 按 etcd revision 条件更新草稿 |
+| GET | `/config/api/plugin_group/draft/detail?id=<draftId>` | 读取草稿 |
+| GET | `/config/api/plugin_group/draft/list` | 列出草稿 |
+| POST | `/config/api/plugin_group/validate` | 严格校验 Schema、xDS 过滤器配置兼容性与名称唯一性，不保存 |
+| POST | `/config/api/plugin_group/preview` | 严格校验并预览持久化 PluginGroup YAML（`http_filters`） |
+| GET | `/config/api/plugin_group/status?id=<draftId>` | 查看草稿、已发布 revision 和脏状态 |
+| GET | `/config/api/plugin_group/diff?id=<draftId>` | 比较草稿与关联的已发布 PluginGroup |
+| PUT | `/config/api/plugin_group/publish?id=<draftId>&expectedRevision=<revision>` | 校验后在一次 etcd 事务中发布到 `<root>/pluginGroup/<name>`（不带 `id`/`expectedRevision` 时保持旧版批量发布兼容） |
+| GET | `/config/api/plugin_group/history?id=<draftId>` | 按时间顺序列出不可变的已发布版本 |
+| PUT | `/config/api/plugin_group/rollback?id=<draftId>&revision=<historyRevision>&expectedRevision=<draftRevision>` | 按草稿 revision 校验后恢复并发布历史版本 |
+| DELETE | `/config/api/plugin_group/draft?id=<draftId>&expectedRevision=<revision>` | 只删除草稿，保留已发布 PluginGroup |
+
+更新时必须提供正数 `expectedRevision`，也可通过 `If-Match` 或 JSON 包装对象 `{ "object": <AdminPluginGroup>, "expectedRevision": 7 }` 传递。并发冲突返回 `10003`；校验失败返回 `10002`，字段路径位于 `data.issues`。已发布配置存于 `<root>/pluginGroup/<name>`，历史快照存于 `<root>/history/plugin-groups/<name>/<rev>`，通过 `<root>/unpublished/plugin-group-generation` 串行化并发写入。
