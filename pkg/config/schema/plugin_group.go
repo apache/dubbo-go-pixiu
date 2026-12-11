@@ -25,14 +25,12 @@ import (
 )
 
 import (
+	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
+	"github.com/apache/dubbo-go-pixiu/pkg/common/copyutil"
+
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"gopkg.in/yaml.v3"
-)
-
-import (
-	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
-	"github.com/apache/dubbo-go-pixiu/pkg/common/copyutil"
 )
 
 // PluginGroupFilter represents one HTTP filter entry in a reusable PluginGroup
@@ -49,12 +47,18 @@ type PluginGroup struct {
 	HTTPFilters []PluginGroupFilter `yaml:"http_filters" json:"http_filters"`
 }
 
+// builtinHTTPFilterCatalog mirrors the HTTP filters that implement and register
+// filter.HttpFilterPlugin under pkg/filter/ so Admin UI suggestions never
+// advertise unimplemented constants. Keeping this list explicit avoids linking
+// the full data-plane filter runtime (and build-tagged wasm packages) into
+// cmd/admin and pkg/config/schema.
 var builtinHTTPFilterCatalog = []string{
 	constant.HTTPProxyFilter,
 	constant.HTTPDubboProxyFilter,
 	constant.HTTPDirectDubboProxyFilter,
 	constant.HTTPApiConfigFilter,
 	constant.HTTPGrpcProxyFilter,
+	constant.HTTPOpenAPIFilter,
 	constant.HTTPCorsFilter,
 	constant.HTTPRateLimitFilter,
 	constant.HTTPCircuitBreakerFilter,
@@ -70,12 +74,11 @@ var builtinHTTPFilterCatalog = []string{
 	constant.HTTPLoadBalanceFilter,
 	constant.HTTPTrafficFilter,
 	constant.HTTPFailInjectFilter,
+	constant.HTTPEventFilter,
 	constant.HTTPAccessLogFilter,
 	constant.HTTPMetricFilter,
 	constant.HTTPPrometheusMetricFilter,
 	constant.TracingFilter,
-	constant.HTTPResponseFilter,
-	constant.HTTPTimeoutFilter,
 	constant.HTTPWasmFilter,
 	constant.LLMProxyFilter,
 	constant.LLMTokenizerFilter,
