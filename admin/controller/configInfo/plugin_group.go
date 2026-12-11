@@ -22,10 +22,12 @@ import (
 )
 
 import (
+	"github.com/gin-gonic/gin"
+)
+
+import (
 	adminconfig "github.com/apache/dubbo-go-pixiu/admin/config"
 	"github.com/apache/dubbo-go-pixiu/pkg/logger"
-
-	"github.com/gin-gonic/gin"
 )
 
 // @Tags Config

@@ -31,13 +31,15 @@ import (
 )
 
 import (
-	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
-
 	"go.etcd.io/etcd/api/v3/mvccpb"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"gopkg.in/yaml.v3"
+)
+
+import (
+	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
 )
 
 const (

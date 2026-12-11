@@ -30,14 +30,16 @@ import (
 )
 
 import (
+	"github.com/gin-gonic/gin"
+
+	"github.com/stretchr/testify/require"
+)
+
+import (
 	adminconfig "github.com/apache/dubbo-go-pixiu/admin/config"
 	"github.com/apache/dubbo-go-pixiu/admin/logic"
 	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
 	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
-
-	"github.com/gin-gonic/gin"
-
-	"github.com/stretchr/testify/require"
 )
 
 type fakePluginGroupDraftService struct {
