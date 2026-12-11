@@ -24,6 +24,7 @@ import (
 const (
 	KindAdminRouteBinding = "AdminRouteBinding"
 	KindAdminCluster      = "AdminCluster"
+	KindAdminListener     = "AdminListener"
 )
 
 // AdminObject is the YAML object edited by Admin. Its stable envelope stays
