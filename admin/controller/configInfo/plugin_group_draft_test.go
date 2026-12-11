@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -29,31 +30,32 @@ import (
 )
 
 import (
+	adminconfig "github.com/apache/dubbo-go-pixiu/admin/config"
+	"github.com/apache/dubbo-go-pixiu/admin/logic"
+	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
+	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
+
 	"github.com/gin-gonic/gin"
 
 	"github.com/stretchr/testify/require"
 )
 
-import (
-	adminconfig "github.com/apache/dubbo-go-pixiu/admin/config"
-	"github.com/apache/dubbo-go-pixiu/admin/logic"
-	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
-	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
-)
-
 type fakePluginGroupDraftService struct {
-	draft          logic.PluginGroupDraft
-	seenObject     schema.AdminObject
-	seenSource     string
-	seenName       string
-	seenDirectOp   string
-	seenRevision   int64
-	seenDraftID    string
-	seenHistoryRev int64
-	updateErr      error
-	constraintErr  error
-	publishErr     error
-	published      []schema.PluginGroup
+	draft             logic.PluginGroupDraft
+	seenObject        schema.AdminObject
+	seenSource        string
+	seenName          string
+	seenDirectOp      string
+	seenLegacyPublish bool
+	seenRevision      int64
+	seenDraftID       string
+	seenHistoryRev    int64
+	updateErr         error
+	constraintErr     error
+	publishErr        error
+	directErr         error
+	legacyPublishErr  error
+	published         []logic.PublishedPluginGroup
 }
 
 func (f *fakePluginGroupDraftService) CreateDraft(_ context.Context, object schema.AdminObject) (logic.PluginGroupDraft, error) {
@@ -104,7 +106,7 @@ func (f *fakePluginGroupDraftService) DeleteDraft(_ context.Context, _ string, r
 	f.seenRevision = revision
 	return nil
 }
-func (f *fakePluginGroupDraftService) ListPublished(context.Context) ([]schema.PluginGroup, error) {
+func (f *fakePluginGroupDraftService) ListPublished(context.Context) ([]logic.PublishedPluginGroup, error) {
 	return f.published, nil
 }
 func (f *fakePluginGroupDraftService) GetPublishedYAML(_ context.Context, name string) (string, error) {
@@ -114,16 +116,26 @@ func (f *fakePluginGroupDraftService) GetPublishedYAML(_ context.Context, name s
 func (f *fakePluginGroupDraftService) CreatePublished(_ context.Context, object schema.AdminObject) (schema.PluginGroup, error) {
 	f.seenDirectOp = "create"
 	f.seenObject = object
+	if f.directErr != nil {
+		return schema.PluginGroup{}, f.directErr
+	}
 	return schema.PluginGroup{Name: object.Metadata.Name}, nil
 }
 func (f *fakePluginGroupDraftService) UpdatePublished(_ context.Context, object schema.AdminObject) (schema.PluginGroup, error) {
 	f.seenDirectOp = "update"
 	f.seenObject = object
+	if f.directErr != nil {
+		return schema.PluginGroup{}, f.directErr
+	}
 	return schema.PluginGroup{Name: object.Metadata.Name}, nil
 }
 func (f *fakePluginGroupDraftService) DeletePublished(_ context.Context, name string) error {
 	f.seenName = name
 	return nil
+}
+func (f *fakePluginGroupDraftService) PublishLegacyStaged(context.Context) error {
+	f.seenLegacyPublish = true
+	return f.legacyPublishErr
 }
 
 type pluginGroupTestResponse struct {
@@ -155,9 +167,11 @@ func TestPluginGroupSchemaDirectCRUDAndDraftEndpoints(t *testing.T) {
 	previous := newPluginGroupDraftService
 	fake := &fakePluginGroupDraftService{
 		draft: logic.PluginGroupDraft{ID: "0123456789abcdef0123456789abcdef", Revision: 5},
-		published: []schema.PluginGroup{{
-			Name:        "security-core",
-			HTTPFilters: []schema.PluginGroupFilter{{Name: constant.HTTPCorsFilter}},
+		published: []logic.PublishedPluginGroup{{
+			PluginGroup: schema.PluginGroup{
+				Name:        "security-core",
+				HTTPFilters: []schema.PluginGroupFilter{{Name: constant.HTTPCorsFilter}},
+			},
 		}},
 	}
 	newPluginGroupDraftService = func() (pluginGroupDraftService, error) { return fake, nil }
@@ -173,10 +187,11 @@ func TestPluginGroupSchemaDirectCRUDAndDraftEndpoints(t *testing.T) {
 	// Direct published CRUD endpoints
 	listResp := invokePluginGroupHandler(t, http.MethodGet, "/config/api/plugin_group/list", nil, nil, GetPluginGroupList)
 	require.Equal(t, adminconfig.OK, listResp.Code)
-	var groups []schema.PluginGroup
+	var groups []logic.PublishedPluginGroup
 	require.NoError(t, json.Unmarshal(listResp.Data, &groups))
 	require.Len(t, groups, 1)
 	require.Equal(t, "security-core", groups[0].Name)
+	require.False(t, groups[0].LegacyFormat)
 
 	detailResp := invokePluginGroupHandler(t, http.MethodGet, "/config/api/plugin_group/detail?name=security-core", nil, nil, DetailPluginGroup)
 	require.Equal(t, adminconfig.OK, detailResp.Code)
@@ -257,13 +272,33 @@ func TestPluginGroupValidatePreviewPublishRollbackAndDeleteEndpoints(t *testing.
 	require.Equal(t, int64(9), fake.seenRevision)
 
 	fake.seenRevision = 0
+	fake.seenLegacyPublish = false
 	legacyPublish := invokePluginGroupHandler(t, http.MethodPut, "/config/api/plugin_group/publish", nil, nil, PublishPluginGroup)
-	require.Equal(t, adminconfig.ERR, legacyPublish.Code)
-	require.Zero(t, fake.seenRevision, "parameterless publish must dispatch to legacy BatchReleasePluginGroup, not draft publish")
+	require.Equal(t, adminconfig.OK, legacyPublish.Code)
+	require.True(t, fake.seenLegacyPublish, "parameterless publish must dispatch to legacy BatchReleasePluginGroup")
+	require.Zero(t, fake.seenRevision, "parameterless publish must not invoke draft publish")
+
+	fake.legacyPublishErr = logic.ErrPluginGroupNameConflict
+	require.Equal(t, adminconfig.RETRY, invokePluginGroupHandler(t, http.MethodPut, "/config/api/plugin_group/publish", nil, nil, PublishPluginGroup).Code)
+	fake.legacyPublishErr = nil
 
 	fake.publishErr = logic.ErrPluginGroupPublishConflict
 	require.Equal(t, adminconfig.RETRY, invokePluginGroupHandler(t, http.MethodPut, "/config/api/plugin_group/publish?id="+fake.draft.ID+"&expectedRevision=9", nil, nil, PublishPluginGroup).Code)
+	fake.publishErr = logic.ErrPluginGroupNameConflict
+	require.Equal(t, adminconfig.RETRY, invokePluginGroupHandler(t, http.MethodPut, "/config/api/plugin_group/publish?id="+fake.draft.ID+"&expectedRevision=9", nil, nil, PublishPluginGroup).Code)
+	fake.publishErr = logic.ErrPluginGroupNameImmutable
+	immutableResp := invokePluginGroupHandler(t, http.MethodPut, "/config/api/plugin_group/publish?id="+fake.draft.ID+"&expectedRevision=9", nil, nil, PublishPluginGroup)
+	require.Equal(t, adminconfig.ERR, immutableResp.Code)
+	var immutableBody pluginGroupErrorResponse
+	require.NoError(t, json.Unmarshal(immutableResp.Data, &immutableBody))
+	require.Len(t, immutableBody.Issues, 1)
+	require.Equal(t, "metadata.name", immutableBody.Issues[0].Path)
+	require.Equal(t, "immutable", immutableBody.Issues[0].Code)
 	fake.publishErr = nil
+
+	fake.directErr = logic.ErrPluginGroupNameConflict
+	require.Equal(t, adminconfig.RETRY, invokePluginGroupHandler(t, http.MethodPost, "/config/api/plugin_group", raw, nil, CreatePluginGroup).Code)
+	fake.directErr = nil
 
 	// Rollback & delete draft
 	require.Equal(t, adminconfig.OK, invokePluginGroupHandler(t, http.MethodPut, "/config/api/plugin_group/rollback?id="+fake.draft.ID+"&revision=2&expectedRevision=10", nil, nil, RollbackPluginGroupDraft).Code)
@@ -272,4 +307,48 @@ func TestPluginGroupValidatePreviewPublishRollbackAndDeleteEndpoints(t *testing.
 
 	require.Equal(t, adminconfig.OK, invokePluginGroupHandler(t, http.MethodDelete, "/config/api/plugin_group/draft?id="+fake.draft.ID+"&expectedRevision=11", nil, nil, DeletePluginGroupDraft).Code)
 	require.Equal(t, int64(11), fake.seenRevision)
+}
+
+func TestPluginGroupFormRequestSizeLimits(t *testing.T) {
+	previous := newPluginGroupDraftService
+	fake := &fakePluginGroupDraftService{draft: logic.PluginGroupDraft{ID: "0123456789abcdef0123456789abcdef", Revision: 1}}
+	newPluginGroupDraftService = func() (pluginGroupDraftService, error) { return fake, nil }
+	t.Cleanup(func() { newPluginGroupDraftService = previous })
+
+	// Valid multipart/form-data request within the 4 MiB bound succeeds.
+	var validMultipart bytes.Buffer
+	mw := multipart.NewWriter(&validMultipart)
+	require.NoError(t, mw.WriteField("content", "name: mp-group\nhttp_filters:\n  - name: dgp.filter.http.cors\n"))
+	require.NoError(t, mw.Close())
+	mpResp := invokePluginGroupHandler(t, http.MethodPost, "/config/api/plugin_group", validMultipart.Bytes(), map[string]string{"Content-Type": mw.FormDataContentType()}, CreatePluginGroup)
+	require.Equal(t, adminconfig.OK, mpResp.Code)
+	require.Equal(t, "mp-group", fake.seenObject.Metadata.Name)
+
+	// Oversized application/x-www-form-urlencoded payload is rejected for both direct and draft decoders.
+	oversized := strings.Repeat("a", maxRouteBindingRequestBytes+1024)
+	urlForm := []byte(url.Values{"content": {oversized}}.Encode())
+	urlHeaders := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+
+	directTooLarge := invokePluginGroupHandler(t, http.MethodPost, "/config/api/plugin_group", urlForm, urlHeaders, CreatePluginGroup)
+	require.Equal(t, adminconfig.ERR, directTooLarge.Code)
+	require.Contains(t, string(directTooLarge.Data), "exceeds size limit")
+
+	draftTooLarge := invokePluginGroupHandler(t, http.MethodPost, "/config/api/plugin_group/draft", urlForm, urlHeaders, CreatePluginGroupDraft)
+	require.Equal(t, adminconfig.ERR, draftTooLarge.Code)
+	require.Contains(t, string(draftTooLarge.Data), "exceeds size limit")
+
+	// Oversized multipart/form-data payload is rejected for both direct and draft decoders.
+	var bigMultipart bytes.Buffer
+	bigWriter := multipart.NewWriter(&bigMultipart)
+	require.NoError(t, bigWriter.WriteField("content", oversized))
+	require.NoError(t, bigWriter.Close())
+	mpHeaders := map[string]string{"Content-Type": bigWriter.FormDataContentType()}
+
+	directMPTooLarge := invokePluginGroupHandler(t, http.MethodPost, "/config/api/plugin_group", bigMultipart.Bytes(), mpHeaders, CreatePluginGroup)
+	require.Equal(t, adminconfig.ERR, directMPTooLarge.Code)
+	require.Contains(t, string(directMPTooLarge.Data), "exceeds size limit")
+
+	validateMPTooLarge := invokePluginGroupHandler(t, http.MethodPost, "/config/api/plugin_group/validate", bigMultipart.Bytes(), mpHeaders, ValidatePluginGroupDraft)
+	require.Equal(t, adminconfig.ERR, validateMPTooLarge.Code)
+	require.Contains(t, string(validateMPTooLarge.Data), "exceeds size limit")
 }

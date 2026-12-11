@@ -32,18 +32,16 @@ import (
 )
 
 import (
+	adminconfig "github.com/apache/dubbo-go-pixiu/admin/config"
+	"github.com/apache/dubbo-go-pixiu/pkg/common/yaml"
+	"github.com/apache/dubbo-go-pixiu/pkg/config"
+	"github.com/apache/dubbo-go-pixiu/pkg/logger"
+
 	gxetcd "github.com/dubbogo/gost/database/kv/etcd/v3"
 
 	perrors "github.com/pkg/errors"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
-)
-
-import (
-	adminconfig "github.com/apache/dubbo-go-pixiu/admin/config"
-	"github.com/apache/dubbo-go-pixiu/pkg/common/yaml"
-	"github.com/apache/dubbo-go-pixiu/pkg/config"
-	"github.com/apache/dubbo-go-pixiu/pkg/logger"
 )
 
 const (
@@ -337,43 +335,14 @@ func BizGetListener(name string) (string, error) {
 	return detail, nil
 }
 
-// BizPublishPluginGroupConfig copies the first staged PluginGroup config into
-// the published namespace, creating it if it does not already exist.
+// BizPublishPluginGroupConfig validates and publishes the first staged
+// PluginGroup config through the shared generation-guarded lifecycle store.
 func BizPublishPluginGroupConfig() error {
-	if adminconfig.Client == nil {
-		return perrors.New("admin etcd client is not initialized")
-	}
-	if adminconfig.Bootstrap == nil {
-		return perrors.New("admin bootstrap is not initialized")
-	}
-
-	draftKeys, draftValues, err := adminconfig.Client.GetChildrenKVList(getPluginGroupPrefixKey(true))
+	store, err := NewAdminPluginGroupDraftStore()
 	if err != nil {
-		return perrors.WithMessage(err, "get unpublished PluginGroup config")
+		return err
 	}
-	if len(draftKeys) == 0 || len(draftKeys) != len(draftValues) {
-		return perrors.New("unpublished PluginGroup config is empty or invalid")
-	}
-
-	publishedKeys, publishedValues, err := adminconfig.Client.GetChildrenKVList(getPluginGroupPrefixKey(false))
-	if err != nil && !errors.Is(err, gxetcd.ErrKVPairNotFound) {
-		return perrors.WithMessage(err, "get published PluginGroup config")
-	}
-	if len(publishedKeys) == 0 {
-		name := strings.TrimPrefix(draftKeys[0], getPluginGroupPrefixKey(true)+"/")
-		if name == draftKeys[0] || name == "" || strings.Contains(name, "/") {
-			return perrors.Errorf("invalid unpublished PluginGroup key %q", draftKeys[0])
-		}
-		key := getPluginGroupPrefixKey(false) + "/" + name
-		return adminconfig.Client.Create(key, draftValues[0])
-	}
-	if len(publishedKeys) != len(publishedValues) {
-		return perrors.New("published PluginGroup config is invalid")
-	}
-	if strings.EqualFold(draftValues[0], publishedValues[0]) {
-		return nil
-	}
-	return adminconfig.Client.Update(publishedKeys[0], draftValues[0])
+	return store.PublishLegacyStaged(context.Background())
 }
 
 // BizGetOPAPolicy fetches the policy raw text. Returns empty string if not found.
@@ -503,13 +472,6 @@ func getClusterKey(path string) string {
 
 func getListenerKey(path string) string {
 	return getRootPath(Listeners) + "/" + path
-}
-
-func getPluginGroupPrefixKey(unpublished bool) string {
-	if unpublished {
-		return getUnpublishedRootPath(PluginGroup)
-	}
-	return getRootPath(PluginGroup)
 }
 
 func getPluginRatelimitKey(unpublished bool) string {

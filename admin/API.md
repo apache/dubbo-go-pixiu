@@ -594,3 +594,16 @@ field paths in `data.issues`. Published PluginGroups are stored under
 `<root>/pluginGroup/<name>` and immutable history under
 `<root>/history/plugin-groups/<name>/<rev>`, serialized with
 `<root>/unpublished/plugin-group-generation`.
+
+**Legacy migration note**: Pre-existing published entries written in the old
+Go-plugin YAML format (`groupName` / `plugins` / `externalLookupName` without
+`http_filters`) are explicitly marked with `"legacyFormat": true` in
+`GET /config/api/plugin_group/list` while preserving their raw YAML in
+`GET /config/api/plugin_group/detail`. Migrate a legacy entry by overwriting it
+with a valid `http_filters` chain via `PUT /config/api/plugin_group` or by
+seeding a draft with `POST /config/api/plugin_group/draft?sourceName=<name>`,
+populating `spec.httpFilters`, and publishing it (or remove obsolete entries
+with `DELETE /config/api/plugin_group?name=<name>`). Legacy staged batch
+releases (`PUT /config/api/plugin_group/publish` without draft parameters)
+likewise validate against the `http_filters` schema and advance
+`<root>/unpublished/plugin-group-generation`.

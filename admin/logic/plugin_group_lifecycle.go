@@ -31,6 +31,8 @@ import (
 )
 
 import (
+	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
+
 	"go.etcd.io/etcd/api/v3/mvccpb"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -38,13 +40,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-import (
-	"github.com/apache/dubbo-go-pixiu/pkg/config/schema"
-)
-
 const (
 	pluginGroupHistorySegment    = "history/plugin-groups"
 	pluginGroupGenerationSegment = "unpublished/plugin-group-generation"
+	pluginGroupNameFieldPath     = "metadata.name"
 )
 
 var (
@@ -68,10 +67,71 @@ type PluginGroupHistoryEntry struct {
 	Object      schema.AdminObject `json:"object"`
 }
 
+// PublishedPluginGroup represents a persisted PluginGroup entry returned by
+// catalog listing. Entries originally written with the legacy Go-plugin schema
+// (groupName/plugins/externalLookupName without http_filters) set LegacyFormat
+// to true so callers can distinguish them from migrated HTTP filter chains.
+type PublishedPluginGroup struct {
+	schema.PluginGroup
+	LegacyFormat bool `json:"legacyFormat,omitempty"`
+}
+
+type pluginGroupConstraintError struct {
+	sentinel error
+	issues   schema.ValidationErrors
+}
+
+func (e pluginGroupConstraintError) Error() string {
+	if len(e.issues) > 0 {
+		return e.issues.Error()
+	}
+	return e.sentinel.Error()
+}
+
+func (e pluginGroupConstraintError) Unwrap() []error {
+	return []error{e.sentinel, e.issues}
+}
+
 type pluginGroupRuntimeEntry struct {
 	keyName string
-	group   schema.PluginGroup
+	group   PublishedPluginGroup
 	kv      *mvccpb.KeyValue
+}
+
+func decodePublishedPluginGroup(keyName string, raw []byte) (PublishedPluginGroup, error) {
+	var group schema.PluginGroup
+	if err := yaml.Unmarshal(raw, &group); err != nil {
+		return PublishedPluginGroup{}, fmt.Errorf("decode published plugin group %q: %w", keyName, err)
+	}
+	var fields map[string]any
+	_ = yaml.Unmarshal(raw, &fields)
+	legacyFormat := isLegacyPluginGroupDocument(fields)
+	if group.Name == "" {
+		if legacyName, ok := fields["groupName"].(string); ok && strings.TrimSpace(legacyName) != "" {
+			group.Name = strings.TrimSpace(legacyName)
+		} else {
+			group.Name = keyName
+		}
+	}
+	if group.HTTPFilters == nil {
+		group.HTTPFilters = []schema.PluginGroupFilter{}
+	}
+	return PublishedPluginGroup{PluginGroup: group, LegacyFormat: legacyFormat}, nil
+}
+
+func isLegacyPluginGroupDocument(fields map[string]any) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	if _, hasHTTPFilters := fields["http_filters"]; hasHTTPFilters {
+		return false
+	}
+	for _, legacyKey := range []string{"groupName", "plugins", "externalLookupName"} {
+		if _, exists := fields[legacyKey]; exists {
+			return true
+		}
+	}
+	return false
 }
 
 func pluginGroupDigest(group schema.PluginGroup) string {
@@ -119,15 +179,9 @@ func (s *PluginGroupDraftStore) publishedEntries(ctx context.Context) ([]pluginG
 		if keyName == "" || strings.Contains(keyName, "/") {
 			continue
 		}
-		var group schema.PluginGroup
-		if err := yaml.Unmarshal(kv.Value, &group); err != nil {
-			return nil, fmt.Errorf("decode published plugin group %q: %w", keyName, err)
-		}
-		if group.Name == "" {
-			group.Name = keyName
-		}
-		if group.HTTPFilters == nil {
-			group.HTTPFilters = []schema.PluginGroupFilter{}
+		group, err := decodePublishedPluginGroup(keyName, kv.Value)
+		if err != nil {
+			return nil, err
 		}
 		entries = append(entries, pluginGroupRuntimeEntry{keyName: keyName, group: group, kv: kv})
 	}
@@ -148,7 +202,7 @@ func (s *PluginGroupDraftStore) ValidateRuntimeConstraints(ctx context.Context, 
 	}
 	if sourceName != "" && compiled.Group.Name != sourceName {
 		return schema.ValidationErrors{{
-			Path:    "metadata.name",
+			Path:    pluginGroupNameFieldPath,
 			Code:    "immutable",
 			Message: fmt.Sprintf("published plugin group %q cannot be renamed", sourceName),
 		}}
@@ -167,9 +221,9 @@ func checkPluginGroupDuplicateName(sourceName, targetName string, entries []plug
 		}
 		if entry.keyName == targetName || strings.TrimSpace(entry.group.Name) == targetName {
 			return schema.ValidationErrors{{
-				Path:    "metadata.name",
+				Path:    pluginGroupNameFieldPath,
 				Code:    "duplicate",
-				Message: "published plugin group name already exists",
+				Message: ErrPluginGroupNameConflict.Error(),
 			}}
 		}
 	}
@@ -217,7 +271,14 @@ func (s *PluginGroupDraftStore) publish(ctx context.Context, draft PluginGroupDr
 
 func checkPluginGroupPublishGuards(draft PluginGroupDraft, target schema.PluginGroup, entries []pluginGroupRuntimeEntry, restoreMissing bool) (*pluginGroupRuntimeEntry, error) {
 	if draft.SourceName != "" && target.Name != draft.SourceName {
-		return nil, fmt.Errorf("%w: %q -> %q", ErrPluginGroupNameImmutable, draft.SourceName, target.Name)
+		return nil, pluginGroupConstraintError{
+			sentinel: ErrPluginGroupNameImmutable,
+			issues: schema.ValidationErrors{{
+				Path:    pluginGroupNameFieldPath,
+				Code:    "immutable",
+				Message: fmt.Sprintf("published plugin group %q cannot be renamed", draft.SourceName),
+			}},
+		}
 	}
 	var source *pluginGroupRuntimeEntry
 	for i := range entries {
@@ -243,7 +304,7 @@ func checkPluginGroupSourceState(draft PluginGroupDraft, source *pluginGroupRunt
 	if source == nil && !restoreMissing {
 		return fmt.Errorf("%w: source plugin group %q was removed", ErrPluginGroupPublishConflict, draft.SourceName)
 	}
-	if source != nil && draft.sourceDigest != "" && pluginGroupDigest(source.group) != draft.sourceDigest {
+	if source != nil && draft.sourceDigest != "" && pluginGroupDigest(source.group.PluginGroup) != draft.sourceDigest {
 		return fmt.Errorf("%w: source plugin group %q changed", ErrPluginGroupPublishConflict, draft.SourceName)
 	}
 	return nil
@@ -376,12 +437,12 @@ func (s *PluginGroupDraftStore) DeleteDraft(ctx context.Context, id string, expe
 
 // ListPublished returns all published plugin groups sorted by name so the
 // Listener editor can pick individual filters or full groups.
-func (s *PluginGroupDraftStore) ListPublished(ctx context.Context) ([]schema.PluginGroup, error) {
+func (s *PluginGroupDraftStore) ListPublished(ctx context.Context) ([]PublishedPluginGroup, error) {
 	entries, err := s.publishedEntries(routeBindingContext(ctx))
 	if err != nil {
 		return nil, err
 	}
-	groups := make([]schema.PluginGroup, 0, len(entries))
+	groups := make([]PublishedPluginGroup, 0, len(entries))
 	for _, entry := range entries {
 		groups = append(groups, entry.group)
 	}
@@ -433,11 +494,12 @@ func (s *PluginGroupDraftStore) writePublished(ctx context.Context, object schem
 	if err != nil {
 		return schema.PluginGroup{}, err
 	}
-	_, existingRevision, exists, err := s.getPublished(ctx, compiled.Group.Name)
+	entries, err := s.publishedEntries(ctx)
 	if err != nil {
 		return schema.PluginGroup{}, err
 	}
-	if err := checkPluginGroupDirectMode(create, exists, compiled.Group.Name); err != nil {
+	existingRevision, err := resolvePluginGroupDirectTarget(create, compiled.Group.Name, entries)
+	if err != nil {
 		return schema.PluginGroup{}, err
 	}
 	runtimeYAML, err := yaml.Marshal(compiled.Group)
@@ -458,6 +520,122 @@ func (s *PluginGroupDraftStore) writePublished(ctx context.Context, object schem
 		return schema.PluginGroup{}, ErrPluginGroupPublishConflict
 	}
 	return compiled.Group, nil
+}
+
+func resolvePluginGroupDirectTarget(create bool, targetName string, entries []pluginGroupRuntimeEntry) (int64, error) {
+	existing, err := findPluginGroupTargetAndCheckConflicts(targetName, entries)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkPluginGroupDirectMode(create, existing != nil, targetName); err != nil {
+		return 0, err
+	}
+	if existing == nil {
+		return 0, nil
+	}
+	return existing.kv.ModRevision, nil
+}
+
+func findPluginGroupTargetAndCheckConflicts(targetName string, entries []pluginGroupRuntimeEntry) (*pluginGroupRuntimeEntry, error) {
+	var existing *pluginGroupRuntimeEntry
+	for i := range entries {
+		entry := &entries[i]
+		if entry.keyName == targetName {
+			existing = entry
+			continue
+		}
+		if strings.TrimSpace(entry.group.Name) == targetName {
+			return nil, fmt.Errorf("%w: %q", ErrPluginGroupNameConflict, targetName)
+		}
+	}
+	return existing, nil
+}
+
+// PublishLegacyStaged validates the first staged document under
+// <root>/unpublished/pluginGroup/ and publishes it through the same
+// catalog-wide uniqueness check and generation-guarded etcd transaction used by
+// draft publication and direct CRUD.
+func (s *PluginGroupDraftStore) PublishLegacyStaged(ctx context.Context) error {
+	ctx = routeBindingContext(ctx)
+	stagedKey, stagedKV, err := s.firstLegacyStaged(ctx)
+	if err != nil {
+		return err
+	}
+	compiled, err := s.compileLegacyStaged(stagedKey, stagedKV.Value)
+	if err != nil {
+		return err
+	}
+	generation, generationRevision, err := s.readNumber(ctx, s.lifecycleKey())
+	if err != nil {
+		return err
+	}
+	entries, err := s.publishedEntries(ctx)
+	if err != nil {
+		return err
+	}
+	existing, err := findPluginGroupTargetAndCheckConflicts(compiled.Group.Name, entries)
+	if err != nil {
+		return err
+	}
+	existingRevision := int64(0)
+	if existing != nil {
+		existingRevision = existing.kv.ModRevision
+	}
+	runtimeYAML, err := yaml.Marshal(compiled.Group)
+	if err != nil {
+		return err
+	}
+	response, err := s.kv.Txn(ctx).If(
+		compareRevision(s.lifecycleKey(), generationRevision),
+		compareRevision(s.runtimeKey(compiled.Group.Name), existingRevision),
+		compareRevision(stagedKey, stagedKV.ModRevision),
+	).Then(
+		clientv3.OpPut(s.runtimeKey(compiled.Group.Name), string(runtimeYAML)),
+		clientv3.OpPut(s.lifecycleKey(), strconv.FormatInt(generation+1, 10)),
+	).Commit()
+	if err != nil {
+		return fmt.Errorf("publish staged plugin group %q: %w", compiled.Group.Name, err)
+	}
+	if !response.Succeeded {
+		return ErrPluginGroupPublishConflict
+	}
+	return nil
+}
+
+func (s *PluginGroupDraftStore) compileLegacyStaged(stagedKey string, raw []byte) (schema.CompiledPluginGroup, error) {
+	object, err := schema.DecodePluginGroupYAML(raw)
+	if err != nil {
+		return schema.CompiledPluginGroup{}, err
+	}
+	if strings.TrimSpace(object.Metadata.Name) == "" {
+		object.Metadata.Name = strings.TrimPrefix(stagedKey, s.legacyStagedPrefix())
+	}
+	registry, err := schema.NewBuiltinRegistry()
+	if err != nil {
+		return schema.CompiledPluginGroup{}, err
+	}
+	return schema.CompileAdminPluginGroup(registry, object)
+}
+
+func (s *PluginGroupDraftStore) firstLegacyStaged(ctx context.Context) (string, *mvccpb.KeyValue, error) {
+	prefix := s.legacyStagedPrefix()
+	response, err := s.kv.Get(ctx, prefix, clientv3.WithPrefix())
+	if err != nil {
+		return "", nil, fmt.Errorf("get unpublished PluginGroup config: %w", err)
+	}
+	var candidates []*mvccpb.KeyValue
+	for _, kv := range response.Kvs {
+		name := strings.TrimPrefix(string(kv.Key), prefix)
+		if name == "" || strings.Contains(name, "/") {
+			continue
+		}
+		candidates = append(candidates, kv)
+	}
+	if len(candidates) == 0 {
+		return "", nil, errors.New("unpublished PluginGroup config is empty or invalid")
+	}
+	sort.Slice(candidates, func(i, j int) bool { return string(candidates[i].Key) < string(candidates[j].Key) })
+	return string(candidates[0].Key), candidates[0], nil
 }
 
 func checkPluginGroupDirectMode(create, exists bool, name string) error {
