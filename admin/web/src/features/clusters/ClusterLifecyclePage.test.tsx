@@ -81,7 +81,9 @@ it('shows an incomplete draft returned by the API and keeps its edits safe from 
   await act(async () => edit?.click())
   const discoveryType = container.querySelector<HTMLSelectElement>('#cluster-spec-type')
   expect(discoveryType?.value).toBe('')
-  const refresh = [...container.querySelectorAll('button')].find((button) => button.textContent === '刷新')
+  const refresh = [...container.querySelectorAll('button')].find(
+    (button) => button.textContent === '刷新',
+  )
   expect(refresh?.disabled).toBe(false)
 
   await act(async () => {
@@ -91,5 +93,9 @@ it('shows an incomplete draft returned by the API and keeps its edits safe from 
   })
   expect(discoveryType?.value).toBe('Static')
   expect(refresh?.disabled).toBe(true)
-  expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/config/api/cluster/draft/list'))).toBe(true)
+  expect(
+    fetchMock.mock.calls.some(([input]) =>
+      String(input).includes('/config/api/cluster/draft/list'),
+    ),
+  ).toBe(true)
 })

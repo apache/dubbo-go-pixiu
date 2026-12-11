@@ -18,6 +18,9 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import type { Dispatch, SetStateAction } from 'react'
+import { ConfirmDialog, useToast } from '../../components/ui'
+import { pickText, type Locale } from '../../i18n'
 import { clusterApi } from '../../services/cluster-api'
 import { clusterLifecycleApi } from '../../services/cluster-lifecycle-api'
 import type {
@@ -25,47 +28,42 @@ import type {
   ClusterDiff,
   ClusterDraft,
   ClusterHistory,
-  ClusterFieldSchema,
   ClusterSchema,
   ClusterStatus,
 } from '../../services/cluster-lifecycle-api'
 import { ApiError } from '../../services/http'
 import type { JsonObject } from '../../types/api'
-import type { Locale } from '../../i18n'
-import { ConfirmDialog } from '../../components/ui/ConfirmDialog'
 import {
-  clusterFieldValue,
   emptyCluster,
   parseClusterYaml,
   stringifyClusterYaml,
   updateClusterField,
 } from './ClusterEditorModel'
+import {
+  ClusterDiffView,
+  ClusterEditorHeader,
+  ClusterEditorTabs,
+  ClusterFormView,
+  ClusterHistoryView,
+  ClusterListView,
+  ClusterPreviewView,
+  type ClusterConfirmAction,
+  type ClusterEditorState,
+  type ClusterEditorTab,
+  type ClusterFilter,
+  type ClusterListRow,
+  type ClusterStatusTone,
+} from './ClusterLifecycleSections'
+import { formatClusterDiffValue, formatClusterRuntimeField } from './clusterDisplay'
 
-type EditorState = { draft: ClusterDraft | null; object: AdminClusterObject; dirty: boolean }
-type ConfirmAction = { kind: 'back' | 'draft' | 'runtime' | 'rollback'; revision?: number }
 type ClusterPageProps = Readonly<{
   locale: Locale
   onDirtyChange?: (dirty: boolean) => void
 }>
 
-function fieldDefinition(
-  schema: ClusterSchema | null,
-  path: string,
-): ClusterFieldSchema | undefined {
-  switch (path) {
-    case 'spec.type':
-      return schema?.fields.type
-    case 'spec.endpoint.address':
-      return schema?.fields.endpoint?.properties?.address
-    case 'spec.endpoint.port':
-      return schema?.fields.endpoint?.properties?.port
-    default:
-      return undefined
-  }
-}
-
 function displayError(error: unknown) {
-  return error instanceof Error ? error.message : String(error)
+  if (error instanceof Error) return error.message
+  return typeof error === 'string' ? error : formatClusterDiffValue(error)
 }
 
 function clusterID(value: JsonObject) {
@@ -73,42 +71,273 @@ function clusterID(value: JsonObject) {
   return Number.isInteger(id) && id > 0 ? id : 0
 }
 
-export function ClusterLifecyclePage({ locale, onDirtyChange }: ClusterPageProps) {
-  const en = locale === 'en-US'
-  const label = (zh: string, english: string) => (en ? english : zh)
-  const [runtime, setRuntime] = useState<JsonObject[]>([])
-  const [drafts, setDrafts] = useState<ClusterDraft[]>([])
-  const [schema, setSchema] = useState<ClusterSchema | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [pageError, setPageError] = useState('')
-  const [editor, setEditor] = useState<EditorState | null>(null)
-  const [status, setStatus] = useState<ClusterStatus | null>(null)
-  const [diff, setDiff] = useState<ClusterDiff | null>(null)
-  const [history, setHistory] = useState<ClusterHistory[]>([])
-  const [mode, setMode] = useState<'form' | 'yaml'>('form')
-  const [yamlText, setYamlText] = useState('')
-  const [yamlError, setYamlError] = useState('')
-  const [issues, setIssues] = useState<Array<{ path: string; message: string }>>([])
-  const [preview, setPreview] = useState('')
-  const [notice, setNotice] = useState('')
-  const [noticeError, setNoticeError] = useState(false)
-  const [busy, setBusy] = useState('')
-  const [confirm, setConfirm] = useState<ConfirmAction | null>(null)
-  const hasUnsavedChanges = Boolean(editor?.dirty || yamlError)
-  const sourceMissing = Boolean(
-    editor?.draft?.sourceId && status?.id === editor.draft.id && !status.publishedExists,
+function draftStatusBadge(
+  draft: ClusterDraft,
+  publishedIDs: Set<number>,
+  locale: Locale,
+): {
+  tone: ClusterStatusTone
+  label: string
+  secondaryTag?: string
+  bucket: 'published' | 'draft'
+} {
+  if (!draft.sourceId) {
+    return {
+      tone: 'draft',
+      label: pickText(locale, '仅草稿', 'Draft only'),
+      bucket: 'draft',
+    }
+  }
+  if (publishedIDs.has(draft.sourceId)) {
+    return {
+      tone: 'published',
+      label: pickText(locale, '已发布', 'Published'),
+      secondaryTag: pickText(locale, '有草稿', 'Draft'),
+      bucket: 'published',
+    }
+  }
+  return {
+    tone: 'disabled',
+    label: pickText(locale, '原集群已删除', 'Published missing'),
+    secondaryTag: pickText(locale, '保留草稿', 'Draft'),
+    bucket: 'draft',
+  }
+}
+
+function buildClusterListRows(
+  drafts: ClusterDraft[],
+  runtime: JsonObject[],
+  locale: Locale,
+): ClusterListRow[] {
+  const publishedIDs = new Set(runtime.map(clusterID))
+  const linked = new Set(drafts.map((draft) => draft.sourceId).filter(Boolean))
+  const draftRows: ClusterListRow[] = drafts.map((draft) => {
+    const badge = draftStatusBadge(draft, publishedIDs, locale)
+    return {
+      key: draft.id,
+      name: draft.object.metadata.name || pickText(locale, '未命名草稿', 'Unnamed draft'),
+      subKey: draft.sourceId
+        ? `${pickText(locale, '运行时 ID', 'Runtime ID')} ${draft.sourceId} · rev ${draft.revision}`
+        : `ID ${draft.id.slice(0, 8)} · rev ${draft.revision}`,
+      type: draft.object.spec?.type || '—',
+      endpoint: `${draft.object.spec?.endpoint?.address || '—'}:${draft.object.spec?.endpoint?.port || '—'}`,
+      statusTone: badge.tone,
+      statusLabel: badge.label,
+      secondaryTag: badge.secondaryTag,
+      filterBucket: badge.bucket,
+      draft,
+    }
+  })
+  const runtimeRows: ClusterListRow[] = runtime
+    .filter((item) => !linked.has(clusterID(item)))
+    .map((item) => {
+      const runtimeId = clusterID(item)
+      return {
+        key: `runtime-${runtimeId}`,
+        name: formatClusterRuntimeField(
+          item.name,
+          pickText(locale, '未命名集群', 'Unnamed cluster'),
+        ),
+        subKey: runtimeId ? `${pickText(locale, '运行时 ID', 'Runtime ID')} ${runtimeId}` : '',
+        type: formatClusterRuntimeField(item.type, '—'),
+        endpoint: `${formatClusterRuntimeField(item.address, '—')}:${formatClusterRuntimeField(item.port, '—')}`,
+        statusTone: 'published',
+        statusLabel: pickText(locale, '已发布', 'Published'),
+        filterBucket: 'published',
+        runtimeItem: item,
+      }
+    })
+  return [...draftRows, ...runtimeRows]
+}
+
+function filterClusterRows(
+  rows: ClusterListRow[],
+  filter: ClusterFilter,
+  query: string,
+): ClusterListRow[] {
+  const keyword = query.trim().toLowerCase()
+  return rows.filter((row) => {
+    if (filter !== 'all' && row.filterBucket !== filter) return false
+    if (!keyword) return true
+    return `${row.name} ${row.subKey} ${row.type} ${row.endpoint}`.toLowerCase().includes(keyword)
+  })
+}
+
+function confirmDialogCopy(confirm: ClusterConfirmAction | null, locale: Locale) {
+  switch (confirm?.kind) {
+    case 'back':
+      return {
+        title: pickText(locale, '放弃未保存改动？', 'Discard unsaved changes?'),
+        description: pickText(
+          locale,
+          '返回列表后，当前尚未保存的草稿改动将会丢失。',
+          'Returning to the list will discard your unsaved draft changes.',
+        ),
+        confirmLabel: pickText(locale, '放弃并返回', 'Discard'),
+        tone: 'danger' as const,
+      }
+    case 'rollback':
+      return {
+        title: pickText(locale, '恢复并发布此版本？', 'Restore and publish this revision?'),
+        description: pickText(
+          locale,
+          '将使用选定历史版本的配置覆盖草稿并发布到运行时网关。',
+          'The selected historical revision will overwrite the draft and publish to the gateway.',
+        ),
+        confirmLabel: pickText(locale, '恢复并发布', 'Restore and publish'),
+        tone: 'primary' as const,
+      }
+    case 'runtime':
+      return {
+        title: pickText(locale, '删除已发布集群？', 'Delete published cluster?'),
+        description: pickText(
+          locale,
+          '运行时集群将被移除，当前草稿会保留以便后续恢复或另存。',
+          'The runtime cluster will be removed while the current draft remains available.',
+        ),
+        confirmLabel: pickText(locale, '确认删除', 'Delete'),
+        tone: 'danger' as const,
+      }
+    default:
+      return {
+        title: pickText(locale, '删除草稿？', 'Delete draft?'),
+        description: pickText(locale, '已发布配置会保留。', 'Published configuration will remain.'),
+        confirmLabel: pickText(locale, '确认删除', 'Delete'),
+        tone: 'danger' as const,
+      }
+  }
+}
+
+function ensureEditableObject(
+  editor: ClusterEditorState | null,
+  yamlError: string,
+  emptyMessage: string,
+): AdminClusterObject {
+  if (!editor || yamlError) {
+    throw new Error(yamlError || emptyMessage)
+  }
+  return editor.object
+}
+
+function parseYamlEditResult(
+  value: string,
+  editor: ClusterEditorState,
+): { editor: ClusterEditorState; yamlError: string; clearIssues: boolean } {
+  try {
+    const object = parseClusterYaml(value, editor.draft?.sourceId)
+    return {
+      editor: { ...editor, object, dirty: true },
+      yamlError: '',
+      clearIssues: true,
+    }
+  } catch (error) {
+    return {
+      editor: { ...editor, dirty: true },
+      yamlError: displayError(error),
+      clearIssues: false,
+    }
+  }
+}
+
+async function saveOrCreateClusterDraft(
+  editor: ClusterEditorState | null,
+  yamlError: string,
+  locale: Locale,
+) {
+  const object = ensureEditableObject(
+    editor,
+    yamlError,
+    pickText(locale, '没有可保存的配置', 'No configuration to save'),
   )
+  return editor?.draft
+    ? clusterLifecycleApi.update(editor.draft, object)
+    : clusterLifecycleApi.create(object)
+}
+
+async function publishValidatedClusterDraft(
+  editor: ClusterEditorState | null,
+  yamlError: string,
+  sourceMissing: boolean,
+  locale: Locale,
+) {
+  if (!editor?.draft || editor.dirty || yamlError) {
+    throw new Error(
+      pickText(locale, '请先保存有效草稿，再发布', 'Save a valid draft before publishing'),
+    )
+  }
+  if (sourceMissing) {
+    throw new Error(
+      pickText(
+        locale,
+        '原集群已删除。请恢复历史版本，或复制为新草稿后发布。',
+        'The original cluster was deleted. Restore a revision or copy this configuration to a new draft.',
+      ),
+    )
+  }
+  await clusterLifecycleApi.publish(editor.draft)
+  return editor.draft
+}
+
+async function createDraftFromPublishedCluster(item: JsonObject, locale: Locale) {
+  const id = clusterID(item)
+  if (!id) throw new Error(pickText(locale, '集群缺少有效 ID', 'Cluster has no valid ID'))
+  return clusterLifecycleApi.fromPublished(id)
+}
+
+async function performConfirmedClusterAction(
+  action: ClusterConfirmAction,
+  draft: ClusterDraft,
+  locale: Locale,
+  callbacks: Readonly<{
+    closeEditor: () => void
+    refreshDraft: (target: ClusterDraft) => Promise<void>
+    reloadList: () => Promise<void>
+    notifySuccess: (message: string) => void
+  }>,
+) {
+  if (action.kind === 'draft') {
+    await clusterLifecycleApi.removeDraft(draft)
+    callbacks.closeEditor()
+    await callbacks.reloadList()
+    callbacks.notifySuccess(pickText(locale, '草稿已删除', 'Draft deleted'))
+    return
+  }
+  if (action.kind === 'runtime' && draft.sourceId) {
+    await clusterApi.remove(String(draft.sourceId))
+    await callbacks.refreshDraft(draft)
+    await callbacks.reloadList()
+    callbacks.notifySuccess(
+      pickText(locale, '已发布集群已删除，草稿仍保留', 'Published cluster deleted; draft remains'),
+    )
+    return
+  }
+  if (action.kind === 'rollback' && action.revision) {
+    await clusterLifecycleApi.rollback(draft, action.revision)
+    await callbacks.refreshDraft(draft)
+    await callbacks.reloadList()
+    callbacks.notifySuccess(
+      pickText(locale, '历史版本已恢复并发布', 'Historical revision restored and published'),
+    )
+  }
+}
+
+function useBeforeUnloadGuard(active: boolean) {
   useEffect(() => {
-    onDirtyChange?.(hasUnsavedChanges)
-  }, [hasUnsavedChanges, onDirtyChange])
-  useEffect(() => {
-    if (!hasUnsavedChanges) return
+    if (!active) return
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault()
     }
     window.addEventListener('beforeunload', onBeforeUnload)
     return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [hasUnsavedChanges])
+  }, [active])
+}
+
+function useClusterListData() {
+  const [runtime, setRuntime] = useState<JsonObject[]>([])
+  const [drafts, setDrafts] = useState<ClusterDraft[]>([])
+  const [schema, setSchema] = useState<ClusterSchema | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [pageError, setPageError] = useState('')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -128,58 +357,30 @@ export function ClusterLifecyclePage({ locale, onDirtyChange }: ClusterPageProps
       setLoading(false)
     }
   }, [])
+
   useEffect(() => {
     void load()
   }, [load])
 
-  const publishedIDs = useMemo(() => new Set(runtime.map(clusterID)), [runtime])
-  const unlinkedRuntime = useMemo(() => {
-    const linked = new Set(drafts.map((draft) => draft.sourceId).filter(Boolean))
-    return runtime.filter((item) => !linked.has(clusterID(item)))
-  }, [drafts, runtime])
+  return { runtime, drafts, schema, loading, pageError, load }
+}
 
-  const openEditor = useCallback((draft: ClusterDraft | null, object: AdminClusterObject) => {
-    setEditor({ draft, object, dirty: false })
-    setMode('form')
-    setYamlText(stringifyClusterYaml(object))
-    setYamlError('')
-    setIssues([])
-    setPreview('')
-    setNotice('')
-    setNoticeError(false)
-    setStatus(null)
-    setDiff(null)
-    setHistory([])
-  }, [])
-
-  const refreshEditor = useCallback(async (draft: ClusterDraft) => {
-    const [fresh, publication, changes, revisions] = await Promise.all([
-      clusterLifecycleApi.detail(draft.id),
-      clusterLifecycleApi.status(draft.id),
-      clusterLifecycleApi.diff(draft.id),
-      clusterLifecycleApi.history(draft.id),
-    ])
-    setEditor({ draft: fresh, object: fresh.object, dirty: false })
-    setYamlText(stringifyClusterYaml(fresh.object))
-    setStatus(publication)
-    setDiff(changes)
-    setHistory(revisions)
-    setIssues([])
-    setYamlError('')
-    setPreview('')
-  }, [])
+function useClusterActionRunner(notifyError: (message: string) => void) {
+  const [busy, setBusy] = useState('')
+  const [errorNotice, setErrorNotice] = useState('')
+  const [issues, setIssues] = useState<Array<{ path: string; message: string }>>([])
 
   const run = async (action: string, work: () => Promise<void>) => {
     if (busy) return
     setBusy(action)
-    setNotice('')
-    setNoticeError(false)
+    setErrorNotice('')
     try {
       await work()
     } catch (error) {
       if (error instanceof ApiError) setIssues(error.issues)
-      setNotice(displayError(error))
-      setNoticeError(true)
+      const message = displayError(error)
+      setErrorNotice(message)
+      notifyError(message)
       window.setTimeout(
         () => document.querySelector<HTMLElement>('.cluster-editor [aria-invalid="true"]')?.focus(),
         0,
@@ -189,633 +390,472 @@ export function ClusterLifecyclePage({ locale, onDirtyChange }: ClusterPageProps
     }
   }
 
-  const openPublished = (item: JsonObject) =>
-    void run('open', async () => {
-      const id = clusterID(item)
-      if (!id) throw new Error(label('集群缺少有效 ID', 'Cluster has no valid ID'))
-      const draft = await clusterLifecycleApi.fromPublished(id)
-      openEditor(draft, draft.object)
-      await refreshEditor(draft)
-      await load()
-    })
+  return { busy, errorNotice, setErrorNotice, issues, setIssues, run }
+}
 
-  const save = () =>
-    void run('save', async () => {
-      if (!editor || yamlError)
-        throw new Error(yamlError || label('没有可保存的配置', 'No configuration to save'))
-      const saved = editor.draft
-        ? await clusterLifecycleApi.update(editor.draft, editor.object)
-        : await clusterLifecycleApi.create(editor.object)
-      await refreshEditor(saved)
-      await load()
-      setNotice(label('草稿已保存', 'Draft saved'))
-    })
+function useClusterEditorSession(
+  setIssues: Dispatch<SetStateAction<Array<{ path: string; message: string }>>>,
+  setErrorNotice: (message: string) => void,
+) {
+  const [editor, setEditor] = useState<ClusterEditorState | null>(null)
+  const [activeTab, setActiveTab] = useState<ClusterEditorTab>('form')
+  const [status, setStatus] = useState<ClusterStatus | null>(null)
+  const [diff, setDiff] = useState<ClusterDiff | null>(null)
+  const [history, setHistory] = useState<ClusterHistory[]>([])
+  const [yamlText, setYamlText] = useState('')
+  const [yamlError, setYamlError] = useState('')
+  const [preview, setPreview] = useState('')
 
-  const validate = () =>
-    void run('validate', async () => {
-      if (!editor || yamlError)
-        throw new Error(yamlError || label('请先检查 YAML', 'Check YAML first'))
+  const openEditor = useCallback(
+    (draft: ClusterDraft | null, object: AdminClusterObject) => {
+      setEditor({ draft, object, dirty: false })
+      setActiveTab('form')
+      setYamlText(stringifyClusterYaml(object))
+      setYamlError('')
       setIssues([])
-      await clusterLifecycleApi.validate(editor.object, editor.draft?.id)
-      setNotice(label('校验通过', 'Validation passed'))
-    })
+      setPreview('')
+      setErrorNotice('')
+      setStatus(null)
+      setDiff(null)
+      setHistory([])
+    },
+    [setErrorNotice, setIssues],
+  )
 
-  const showPreview = () =>
-    void run('preview', async () => {
-      if (!editor || yamlError)
-        throw new Error(yamlError || label('请先检查 YAML', 'Check YAML first'))
+  const refreshEditor = useCallback(
+    async (draft: ClusterDraft) => {
+      const [fresh, publication, changes, revisions] = await Promise.all([
+        clusterLifecycleApi.detail(draft.id),
+        clusterLifecycleApi.status(draft.id),
+        clusterLifecycleApi.diff(draft.id),
+        clusterLifecycleApi.history(draft.id),
+      ])
+      setEditor({ draft: fresh, object: fresh.object, dirty: false })
+      setYamlText(stringifyClusterYaml(fresh.object))
+      setStatus(publication)
+      setDiff(changes)
+      setHistory(revisions)
       setIssues([])
-      const result = await clusterLifecycleApi.preview(editor.object, editor.draft?.id)
-      setPreview(result.yaml)
-      setNotice(label('已生成运行时 YAML 预览', 'Runtime YAML preview ready'))
-    })
-
-  const publish = () =>
-    void run('publish', async () => {
-      if (!editor?.draft || editor.dirty || yamlError) {
-        throw new Error(label('请先保存有效草稿，再发布', 'Save a valid draft before publishing'))
-      }
-      if (sourceMissing) {
-        throw new Error(
-          label(
-            '原集群已删除。请恢复历史版本，或复制为新草稿后发布。',
-            'The original cluster was deleted. Restore a revision or copy this configuration to a new draft.',
-          ),
-        )
-      }
-      setIssues([])
-      await clusterLifecycleApi.publish(editor.draft)
-      await refreshEditor(editor.draft)
-      await load()
-      setNotice(
-        label('集群已发布，正在通过 xDS 生效', 'Cluster published; xDS propagation is in progress'),
-      )
-    })
-
-  const copyAsNewDraft = () =>
-    void run('copy', async () => {
-      if (!editor || yamlError) {
-        throw new Error(yamlError || label('没有可复制的配置', 'No configuration to copy'))
-      }
-      const copied = await clusterLifecycleApi.create(editor.object)
-      openEditor(copied, copied.object)
-      await refreshEditor(copied)
-      await load()
-      setNotice(
-        label('已复制为新草稿，原草稿仍保留', 'Copied to a new draft; the original draft remains'),
-      )
-    })
-
-  const confirmed = () => {
-    const action = confirm
-    setConfirm(null)
-    if (!action) return
-    if (action.kind === 'back') {
-      setEditor(null)
-      return
-    }
-    void run(action.kind, async () => {
-      if (!editor?.draft) return
-      if (action.kind === 'draft') {
-        await clusterLifecycleApi.removeDraft(editor.draft)
-        setEditor(null)
-        await load()
-      } else if (action.kind === 'runtime') {
-        if (!editor.draft.sourceId) return
-        await clusterApi.remove(String(editor.draft.sourceId))
-        await refreshEditor(editor.draft)
-        await load()
-        setNotice(label('已发布集群已删除，草稿仍保留', 'Published cluster deleted; draft remains'))
-      } else if (action.kind === 'rollback' && action.revision) {
-        await clusterLifecycleApi.rollback(editor.draft, action.revision)
-        await refreshEditor(editor.draft)
-        await load()
-        setNotice(label('历史版本已恢复并发布', 'Historical revision restored and published'))
-      }
-    })
-  }
-
-  const back = () => {
-    if (editor?.dirty || yamlError) setConfirm({ kind: 'back' })
-    else setEditor(null)
-  }
+      setYamlError('')
+      setPreview('')
+    },
+    [setIssues],
+  )
 
   const changeField = (path: string, value: string) => {
     if (!editor) return
     const object = updateClusterField(editor.object, path, value)
     setEditor({ ...editor, object, dirty: true })
     setYamlText(stringifyClusterYaml(object))
-    setIssues(issues.filter((issue) => issue.path !== path))
+    setIssues((current) => current.filter((issue) => issue.path !== path))
+    setErrorNotice('')
     setPreview('')
   }
 
   const changeYaml = (value: string) => {
     setYamlText(value)
     setPreview('')
+    setErrorNotice('')
     if (!editor) return
-    try {
-      const object = parseClusterYaml(value, editor.draft?.sourceId)
-      setEditor({ ...editor, object, dirty: true })
-      setYamlError('')
+    const next = parseYamlEditResult(value, editor)
+    setEditor(next.editor)
+    setYamlError(next.yamlError)
+    if (next.clearIssues) setIssues([])
+  }
+
+  const closeEditor = useCallback(() => setEditor(null), [])
+
+  return {
+    editor,
+    activeTab,
+    setActiveTab,
+    status,
+    diff,
+    history,
+    yamlText,
+    setYamlText,
+    yamlError,
+    preview,
+    setPreview,
+    openEditor,
+    refreshEditor,
+    closeEditor,
+    changeField,
+    changeYaml,
+  }
+}
+
+function ClusterEditorTabPanel({
+  locale,
+  activeTab,
+  editor,
+  schema,
+  status,
+  diff,
+  history,
+  issues,
+  preview,
+  yamlText,
+  yamlError,
+  busy,
+  hasUnsavedChanges,
+  onChangeField,
+  onChangeYaml,
+  onSave,
+  onSaveAndDiff,
+  onRefresh,
+  onGeneratePreview,
+  onSyncToForm,
+  onRequestConfirm,
+}: Readonly<{
+  locale: Locale
+  activeTab: ClusterEditorTab
+  editor: ClusterEditorState
+  schema: ClusterSchema | null
+  status: ClusterStatus | null
+  diff: ClusterDiff | null
+  history: ClusterHistory[]
+  issues: Array<{ path: string; message: string }>
+  preview: string
+  yamlText: string
+  yamlError: string
+  busy: string
+  hasUnsavedChanges: boolean
+  onChangeField: (path: string, value: string) => void
+  onChangeYaml: (value: string) => void
+  onSave: () => void
+  onSaveAndDiff: () => void
+  onRefresh: () => void
+  onGeneratePreview: () => void
+  onSyncToForm: () => void
+  onRequestConfirm: (action: ClusterConfirmAction) => void
+}>) {
+  if (activeTab === 'form') {
+    return (
+      <ClusterFormView
+        locale={locale}
+        editor={editor}
+        schema={schema}
+        status={status}
+        issues={issues}
+        busy={busy}
+        onChangeField={onChangeField}
+        onSave={onSave}
+        onRequestConfirm={onRequestConfirm}
+      />
+    )
+  }
+  if (activeTab === 'diff') {
+    return (
+      <ClusterDiffView
+        locale={locale}
+        diff={diff}
+        needsSave={!editor.draft || hasUnsavedChanges}
+        busy={busy}
+        onRefresh={onRefresh}
+        onSaveAndDiff={onSaveAndDiff}
+      />
+    )
+  }
+  if (activeTab === 'history') {
+    return (
+      <ClusterHistoryView
+        locale={locale}
+        history={history}
+        publishedExists={Boolean(status?.publishedExists)}
+        canRollback={!editor.dirty && !yamlError}
+        busy={Boolean(busy)}
+        onRollback={(revision) => onRequestConfirm({ kind: 'rollback', revision })}
+      />
+    )
+  }
+  return (
+    <ClusterPreviewView
+      locale={locale}
+      activeTab={activeTab}
+      busy={busy}
+      previewYaml={preview}
+      yamlText={yamlText}
+      yamlError={yamlError}
+      onChangeYaml={onChangeYaml}
+      onSyncToForm={onSyncToForm}
+      onGeneratePreview={onGeneratePreview}
+    />
+  )
+}
+
+function dispatchConfirmedClusterAction(
+  action: ClusterConfirmAction | null,
+  draft: ClusterDraft | null | undefined,
+  locale: Locale,
+  run: (action: string, work: () => Promise<void>) => Promise<void>,
+  callbacks: Readonly<{
+    closeEditor: () => void
+    refreshDraft: (target: ClusterDraft) => Promise<void>
+    reloadList: () => Promise<void>
+    notifySuccess: (message: string) => void
+  }>,
+) {
+  if (!action) return
+  if (action.kind === 'back') {
+    callbacks.closeEditor()
+    return
+  }
+  if (!draft) return
+  void run(action.kind, () => performConfirmedClusterAction(action, draft, locale, callbacks))
+}
+
+function useClusterEditorCommands(
+  locale: Locale,
+  session: ReturnType<typeof useClusterEditorSession>,
+  runner: ReturnType<typeof useClusterActionRunner>,
+  reloadList: () => Promise<void>,
+  notifySuccess: (message: string) => void,
+) {
+  const { editor, status, yamlError } = session
+  const { setIssues, run } = runner
+  const sourceMissing = Boolean(
+    editor?.draft?.sourceId && status?.id === editor.draft.id && !status.publishedExists,
+  )
+
+  const openDraft = (draft: ClusterDraft) =>
+    void run('open', async () => {
+      session.openEditor(draft, draft.object)
+      await session.refreshEditor(draft)
+    })
+
+  const openPublished = (item: JsonObject) =>
+    void run('open', async () => {
+      const draft = await createDraftFromPublishedCluster(item, locale)
+      session.openEditor(draft, draft.object)
+      await session.refreshEditor(draft)
+      await reloadList()
+    })
+
+  const save = () =>
+    void run('save', async () => {
+      const saved = await saveOrCreateClusterDraft(editor, yamlError, locale)
+      await session.refreshEditor(saved)
+      await reloadList()
+      notifySuccess(pickText(locale, '草稿已保存', 'Draft saved'))
+    })
+
+  const validate = () =>
+    void run('validate', async () => {
+      const object = ensureEditableObject(
+        editor,
+        yamlError,
+        pickText(locale, '请先检查 YAML', 'Check YAML first'),
+      )
       setIssues([])
-    } catch (error) {
-      setYamlError(displayError(error))
-      setEditor({ ...editor, dirty: true })
-    }
-  }
+      await clusterLifecycleApi.validate(object, editor?.draft?.id)
+      notifySuccess(pickText(locale, '校验通过', 'Validation passed'))
+    })
 
-  const field = (
-    path: string,
-    title: string,
-    hint: string,
-    kind: 'text' | 'number' | 'select' = 'text',
-  ) => {
-    if (!editor) return null
-    const definition = fieldDefinition(schema, path)
-    const error = issues.find((issue) => issue.path === path)?.message
-    const id = `cluster-${path.replace(/\./g, '-')}`
-    const value = clusterFieldValue(editor.object, path)
-    const choices = definition?.enum ?? []
-    return (
-      <div className="cluster-field" key={path}>
-        <label htmlFor={id}>
-          {title}
-          {definition?.required ? ' *' : ''}
-        </label>
-        {kind === 'select' ? (
-          <select
-            id={id}
-            value={value}
-            onChange={(event) => changeField(path, event.target.value)}
-            aria-invalid={Boolean(error)}
-            aria-describedby={error ? `${id}-error` : `${id}-hint`}
-          >
-            <option value="">{label('请选择', 'Select a type')}</option>
-            {value && !choices.includes(value) && <option value={value}>{value}</option>}
-            {choices.map((option) => (
-              <option key={option} value={option}>
-                {option}
-              </option>
-            ))}
-          </select>
-        ) : (
-          <input
-            id={id}
-            type={kind}
-            value={value}
-            placeholder={definition?.ui?.placeholder ?? hint}
-            min={kind === 'number' ? definition?.minimum : undefined}
-            max={kind === 'number' ? definition?.maximum : undefined}
-            step={kind === 'number' ? 1 : undefined}
-            onChange={(event) => changeField(path, event.target.value)}
-            aria-invalid={Boolean(error)}
-            aria-describedby={error ? `${id}-error` : `${id}-hint`}
-          />
-        )}
-        {error ? (
-          <small id={`${id}-error`} className="route-field-error">
-            {error}
-          </small>
-        ) : (
-          <small id={`${id}-hint`}>{hint}</small>
-        )}
-      </div>
-    )
-  }
-
-  const renderDiff = () => {
-    if (editor?.dirty) {
-      return (
-        <p className="muted">
-          {label('保存草稿后刷新差异。', 'Save the draft to refresh the diff.')}
-        </p>
+  const generatePreview = (silent = false) =>
+    void run('preview', async () => {
+      const object = ensureEditableObject(
+        editor,
+        yamlError,
+        pickText(locale, '请先检查 YAML', 'Check YAML first'),
       )
-    }
-    if (!diff?.changes.length) {
-      return <p className="muted">{label('暂无差异', 'No changes')}</p>
-    }
-    return (
-      <ul className="cluster-diff">
-        {diff.changes.map((change) => (
-          <li key={change.path}>
-            <code>{change.path}</code>
-            <span>
-              {String(change.before ?? '∅')} → {String(change.after ?? '∅')}
-            </span>
-          </li>
-        ))}
-      </ul>
-    )
-  }
+      setIssues([])
+      const result = await clusterLifecycleApi.preview(object, editor?.draft?.id)
+      session.setPreview(result.yaml)
+      if (!silent) {
+        notifySuccess(pickText(locale, '已生成运行时 YAML 预览', 'Runtime YAML preview ready'))
+      }
+    })
 
-  const renderEditorHeader = (current: EditorState) => (
-    <>
-      <div className="route-editor-backbar">
-        <button type="button" className="route-editor-back" onClick={back}>
-          {label('← 返回集群', '← Back to clusters')}
-        </button>
-        <span className="cluster-editor-id">
-          {current.draft
-            ? `${label('草稿', 'Draft')} ${current.draft.id.slice(0, 8)}`
-            : label('新草稿', 'New draft')}
-        </span>
-      </div>
-      <div className="cluster-editor-heading">
-        <div>
-          <p className="eyebrow">CLUSTER CONFIGURATION</p>
-          <h1>{current.object.metadata.name || label('未命名集群', 'Unnamed cluster')}</h1>
-          <p className="muted">
-            {sourceMissing
-              ? label('原集群已删除 · 草稿保留', 'Original cluster deleted · draft retained')
-              : status?.publishedExists
-                ? label('已发布 · 可继续编辑草稿', 'Published · draft can be edited')
-                : label('草稿尚未发布', 'Draft is not published')}
-            {current.dirty ? ` · ${label('有未保存改动', 'Unsaved changes')}` : ''}
-          </p>
-        </div>
-        <div className="cluster-actions">
-          <button type="button" className="secondary" disabled={Boolean(busy)} onClick={validate}>
-            {label('校验', 'Validate')}
-          </button>
-          <button
-            type="button"
-            className="secondary"
-            disabled={Boolean(busy)}
-            onClick={showPreview}
-          >
-            {label('预览', 'Preview')}
-          </button>
-          <button type="button" className="secondary" disabled={Boolean(busy)} onClick={save}>
-            {busy === 'save' ? label('保存中…', 'Saving…') : label('保存草稿', 'Save draft')}
-          </button>
-          <button
-            type="button"
-            className="primary"
-            disabled={
-              Boolean(busy) ||
-              !current.draft ||
-              status?.id !== current.draft.id ||
-              sourceMissing ||
-              current.dirty ||
-              Boolean(yamlError)
-            }
-            onClick={publish}
-          >
-            {busy === 'publish' ? label('发布中…', 'Publishing…') : label('发布', 'Publish')}
-          </button>
-        </div>
-      </div>
-      {sourceMissing && (
-        <div className="cluster-notice cluster-recovery" role="status">
-          <p>
-            {history.length
-              ? label(
-                  '原集群已删除，无法直接发布此草稿。可从发布历史恢复，或将当前配置复制为新草稿。',
-                  'The original cluster was deleted. Restore a published revision, or copy this configuration to a new draft.',
-                )
-              : label(
-                  '原集群已删除，无法直接发布此草稿。将当前配置复制为新草稿后即可继续发布。',
-                  'The original cluster was deleted. Copy this configuration to a new draft to publish it.',
-                )}
-          </p>
-          <button
-            type="button"
-            className="secondary"
-            disabled={Boolean(busy) || Boolean(yamlError)}
-            onClick={copyAsNewDraft}
-          >
-            {busy === 'copy'
-              ? label('正在复制…', 'Copying…')
-              : label('复制为新草稿', 'Copy to new draft')}
-          </button>
-        </div>
-      )}
-      {notice && (
-        <div
-          className={`cluster-notice ${noticeError ? 'error' : ''}`}
-          role={noticeError ? 'alert' : 'status'}
-        >
-          {notice}
-        </div>
-      )}
-    </>
-  )
-
-  const renderEditorFooter = (current: EditorState) => (
-    <>
-      {current.draft && (
-        <section className="panel cluster-history">
-          <div className="cluster-section-head">
-            <h2>{label('发布历史', 'Published history')}</h2>
-            <button
-              type="button"
-              className="secondary"
-              disabled={Boolean(busy) || hasUnsavedChanges}
-              onClick={() =>
-                void run('refresh', async () => {
-                  if (current.draft) await refreshEditor(current.draft)
-                })
-              }
-            >
-              {label('刷新', 'Refresh')}
-            </button>
-          </div>
-          {history.length ? (
-            <ul>
-              {history.map((entry) => (
-                <li key={entry.revision}>
-                  <span>
-                    <strong>#{entry.revision}</strong> ·{' '}
-                    {new Date(entry.publishedAt).toLocaleString(locale)} ·{' '}
-                    {entry.object.metadata.name}
-                  </span>
-                  <button
-                    type="button"
-                    className="link-btn"
-                    disabled={Boolean(busy) || current.dirty}
-                    onClick={() => setConfirm({ kind: 'rollback', revision: entry.revision })}
-                  >
-                    {label('恢复并发布', 'Restore and publish')}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="muted">{label('还没有发布历史。', 'No published revisions yet.')}</p>
-          )}
-        </section>
-      )}
-      {current.draft && (
-        <div className="cluster-danger-actions">
-          <button
-            type="button"
-            className="link-btn"
-            disabled={Boolean(busy)}
-            onClick={() => setConfirm({ kind: 'draft' })}
-          >
-            {label('删除草稿', 'Delete draft')}
-          </button>
-          {status?.publishedExists && (
-            <button
-              type="button"
-              className="link-btn"
-              disabled={Boolean(busy)}
-              onClick={() => setConfirm({ kind: 'runtime' })}
-            >
-              {label('删除已发布集群', 'Delete published cluster')}
-            </button>
-          )}
-        </div>
-      )}
-    </>
-  )
-
-  const renderEditor = () => {
-    if (!editor) return null
-    return (
-      <div className="cluster-editor">
-        {renderEditorHeader(editor)}
-        <div
-          className="route-editor-tabs"
-          role="tablist"
-          aria-label={label('编辑模式', 'Edit mode')}
-        >
-          <button
-            role="tab"
-            aria-selected={mode === 'form'}
-            className={mode === 'form' ? 'active' : ''}
-            onClick={() => {
-              if (!yamlError) setMode('form')
-            }}
-          >
-            {label('结构化表单', 'Form')}
-          </button>
-          <button
-            role="tab"
-            aria-selected={mode === 'yaml'}
-            className={mode === 'yaml' ? 'active' : ''}
-            onClick={() => {
-              if (mode === 'form') setYamlText(stringifyClusterYaml(editor.object))
-              setMode('yaml')
-            }}
-          >
-            {label('高级 YAML', 'Advanced YAML')}
-          </button>
-        </div>
-        {mode === 'form' ? (
-          <form
-            className="panel cluster-form"
-            noValidate
-            onSubmit={(event) => {
-              event.preventDefault()
-              save()
-            }}
-          >
-            {field(
-              'metadata.name',
-              label('集群名称', 'Cluster name'),
-              label('例如 user-provider', 'For example user-provider'),
-            )}
-            {field(
-              'spec.type',
-              label('发现类型', 'Discovery type'),
-              label('选择运行时支持的类型', 'Choose a supported discovery type'),
-              'select',
-            )}
-            {field('spec.endpoint.address', label('端点地址', 'Endpoint address'), '127.0.0.1')}
-            {field('spec.endpoint.port', label('端点端口', 'Endpoint port'), '20880', 'number')}
-          </form>
-        ) : (
-          <div className="panel cluster-yaml-panel">
-            <label htmlFor="cluster-yaml">
-              {label('旧版 Cluster YAML', 'Legacy Cluster YAML')}
-            </label>
-            <p className="muted">
-              {label(
-                '运行时 ID 由系统管理；可粘贴旧版 YAML。',
-                'Runtime ID is managed by Pixiu; you can paste legacy YAML.',
-              )}
-            </p>
-            <textarea
-              id="cluster-yaml"
-              className="resize-none"
-              spellCheck={false}
-              value={yamlText}
-              onChange={(event) => changeYaml(event.target.value)}
-              aria-invalid={Boolean(yamlError)}
-              aria-describedby={yamlError ? 'cluster-yaml-error' : undefined}
-            />
-            {yamlError && (
-              <p id="cluster-yaml-error" className="route-field-error" role="alert">
-                {yamlError}
-              </p>
-            )}
-          </div>
-        )}
-        <div className="cluster-inspector">
-          <section className="panel">
-            <h2>{label('运行时预览', 'Runtime preview')}</h2>
-            {preview ? (
-              <pre>{preview}</pre>
-            ) : (
-              <p className="muted">
-                {label('点击预览生成即将发布的 YAML。', 'Preview the YAML that will be published.')}
-              </p>
-            )}
-          </section>
-          <section className="panel">
-            <h2>{label('草稿与已发布差异', 'Draft and published diff')}</h2>
-            {renderDiff()}
-          </section>
-        </div>
-        {renderEditorFooter(editor)}
-      </div>
-    )
-  }
-
-  const draftStatus = (draft: ClusterDraft) => {
-    if (!draft.sourceId) return label('草稿', 'Draft')
-    if (publishedIDs.has(draft.sourceId)) return label('已发布 / 草稿', 'Published / draft')
-    return label('已删除 / 草稿', 'Published missing / draft')
-  }
-
-  const renderListContent = () => {
-    if (loading) return <div className="loading-skeleton" />
-    if (pageError) {
-      return (
-        <div className="empty" role="alert">
-          {pageError}
-          <button className="secondary" onClick={() => void load()}>
-            {label('重试', 'Retry')}
-          </button>
-        </div>
+  const publish = () =>
+    void run('publish', async () => {
+      setIssues([])
+      const draft = await publishValidatedClusterDraft(editor, yamlError, sourceMissing, locale)
+      await session.refreshEditor(draft)
+      await reloadList()
+      notifySuccess(
+        pickText(
+          locale,
+          '集群已发布，正在通过 xDS 生效',
+          'Cluster published; xDS propagation is in progress',
+        ),
       )
-    }
-    if (!drafts.length && !unlinkedRuntime.length) {
-      return (
-        <div className="empty">
-          {label('暂无集群。创建草稿开始配置。', 'No clusters yet. Create a draft to get started.')}
-        </div>
+    })
+
+  const copyAsNewDraft = () =>
+    void run('copy', async () => {
+      const object = ensureEditableObject(
+        editor,
+        yamlError,
+        pickText(locale, '没有可复制的配置', 'No configuration to copy'),
       )
-    }
-    return (
-      <div className="cluster-table-scroll">
-        <table>
-          <thead>
-            <tr>
-              <th>{label('名称', 'Name')}</th>
-              <th>{label('类型', 'Type')}</th>
-              <th>{label('端点', 'Endpoint')}</th>
-              <th>{label('状态', 'Status')}</th>
-              <th>{label('操作', 'Actions')}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {drafts.map((draft) => (
-              <tr key={draft.id}>
-                <td>
-                  <b>{draft.object.metadata.name || label('未命名草稿', 'Unnamed draft')}</b>
-                </td>
-                <td>{draft.object.spec?.type || '—'}</td>
-                <td>
-                  {draft.object.spec?.endpoint?.address || '—'}:
-                  {draft.object.spec?.endpoint?.port || '—'}
-                </td>
-                <td>{draftStatus(draft)}</td>
-                <td>
-                  <button
-                    className="link-btn"
-                    disabled={Boolean(busy)}
-                    onClick={() =>
-                      void run('open', async () => {
-                        openEditor(draft, draft.object)
-                        await refreshEditor(draft)
-                      })
-                    }
-                  >
-                    {label('编辑', 'Edit')}
-                  </button>
-                </td>
-              </tr>
-            ))}
-            {unlinkedRuntime.map((item) => (
-              <tr key={`runtime-${clusterID(item)}`}>
-                <td>
-                  <b>{String(item.name || label('未命名集群', 'Unnamed cluster'))}</b>
-                </td>
-                <td>{String(item.type || '—')}</td>
-                <td>
-                  {String(item.address || '—')}:{String(item.port || '—')}
-                </td>
-                <td>{label('已发布', 'Published')}</td>
-                <td>
-                  <button
-                    className="link-btn"
-                    disabled={Boolean(busy)}
-                    onClick={() => openPublished(item)}
-                  >
-                    {label('编辑', 'Edit')}
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    )
-  }
+      const copied = await clusterLifecycleApi.create(object)
+      session.openEditor(copied, copied.object)
+      await session.refreshEditor(copied)
+      await reloadList()
+      notifySuccess(
+        pickText(
+          locale,
+          '已复制为新草稿，原草稿仍保留',
+          'Copied to a new draft; the original draft remains',
+        ),
+      )
+    })
 
-  const renderList = () => (
-    <>
-      <div className="placeholder-head">
-        <div>
-          <p className="eyebrow">CLUSTER CONFIGURATION</p>
-          <h1>{label('集群', 'Clusters')}</h1>
-          <p className="muted">
-            {label(
-              '编辑草稿，预览配置，再发布到网关。',
-              'Edit drafts, preview configuration, then publish to the gateway.',
-            )}
-          </p>
-        </div>
-        <button
-          className="primary"
-          onClick={() => openEditor(null, emptyCluster(schema?.fields.type?.default))}
-          disabled={loading || !schema}
-        >
-          {label('新建草稿', 'New draft')}
-        </button>
-      </div>
-      <div className="panel route-panel cluster-list">{renderListContent()}</div>
-    </>
+  const refreshEditorData = () =>
+    void run('refresh', async () => {
+      if (editor?.draft) await session.refreshEditor(editor.draft)
+    })
+
+  return {
+    sourceMissing,
+    openDraft,
+    openPublished,
+    save,
+    validate,
+    generatePreview,
+    publish,
+    copyAsNewDraft,
+    refreshEditorData,
+  }
+}
+
+export function ClusterLifecyclePage({ locale, onDirtyChange }: ClusterPageProps) {
+  const toast = useToast()
+  const { runtime, drafts, schema, loading, pageError, load } = useClusterListData()
+  const [query, setQuery] = useState('')
+  const [filter, setFilter] = useState<ClusterFilter>('all')
+  const [confirm, setConfirm] = useState<ClusterConfirmAction | null>(null)
+  const runner = useClusterActionRunner(toast.error)
+  const session = useClusterEditorSession(runner.setIssues, runner.setErrorNotice)
+  const commands = useClusterEditorCommands(locale, session, runner, load, toast.success)
+  const { editor, status, yamlError } = session
+  const hasUnsavedChanges = Boolean(editor?.dirty || yamlError)
+
+  useEffect(() => {
+    onDirtyChange?.(hasUnsavedChanges)
+  }, [hasUnsavedChanges, onDirtyChange])
+
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
+  useBeforeUnloadGuard(hasUnsavedChanges)
+
+  const rows = useMemo(
+    () => buildClusterListRows(drafts, runtime, locale),
+    [drafts, locale, runtime],
   )
+  const filteredRows = useMemo(() => filterClusterRows(rows, filter, query), [filter, query, rows])
 
-  const confirmationTitle = () => {
-    switch (confirm?.kind) {
-      case 'back':
-        return label('放弃未保存改动？', 'Discard unsaved changes?')
-      case 'rollback':
-        return label('恢复并发布此版本？', 'Restore and publish this revision?')
-      case 'runtime':
-        return label('删除已发布集群？', 'Delete published cluster?')
-      default:
-        return label('删除草稿？', 'Delete draft?')
+  const selectTab = (nextTab: ClusterEditorTab) => {
+    if (nextTab === 'yaml' && editor) {
+      session.setYamlText(stringifyClusterYaml(editor.object))
+    }
+    session.setActiveTab(nextTab)
+    if (nextTab === 'preview' && editor && !session.preview && !yamlError) {
+      commands.generatePreview(true)
     }
   }
+
+  const confirmed = () => {
+    const action = confirm
+    setConfirm(null)
+    dispatchConfirmedClusterAction(action, editor?.draft, locale, runner.run, {
+      closeEditor: session.closeEditor,
+      refreshDraft: session.refreshEditor,
+      reloadList: load,
+      notifySuccess: toast.success,
+    })
+  }
+
+  const back = () => {
+    if (hasUnsavedChanges) setConfirm({ kind: 'back' })
+    else session.closeEditor()
+  }
+
+  const dialogCopy = confirmDialogCopy(confirm, locale)
+  const diffCount = session.diff?.changes.length ?? 0
 
   return (
     <div className="page-resource cluster-lifecycle">
-      {editor ? renderEditor() : renderList()}
+      {editor ? (
+        <div className="route-editor-page cluster-editor">
+          <ClusterEditorHeader
+            locale={locale}
+            current={editor}
+            status={status}
+            sourceMissing={commands.sourceMissing}
+            historyCount={session.history.length}
+            busy={runner.busy}
+            hasUnsavedChanges={hasUnsavedChanges}
+            yamlError={yamlError}
+            errorNotice={runner.errorNotice}
+            onBack={back}
+            onRefresh={commands.refreshEditorData}
+            onValidate={commands.validate}
+            onSave={commands.save}
+            onPublish={commands.publish}
+            onCopyAsNewDraft={commands.copyAsNewDraft}
+          />
+          <ClusterEditorTabs
+            locale={locale}
+            activeTab={session.activeTab}
+            diffCount={diffCount}
+            historyCount={session.history.length}
+            yamlError={yamlError}
+            onChange={selectTab}
+          />
+          <ClusterEditorTabPanel
+            locale={locale}
+            activeTab={session.activeTab}
+            editor={editor}
+            schema={schema}
+            status={status}
+            diff={session.diff}
+            history={session.history}
+            issues={runner.issues}
+            preview={session.preview}
+            yamlText={session.yamlText}
+            yamlError={yamlError}
+            busy={runner.busy}
+            hasUnsavedChanges={hasUnsavedChanges}
+            onChangeField={session.changeField}
+            onChangeYaml={session.changeYaml}
+            onSave={commands.save}
+            onSaveAndDiff={commands.save}
+            onRefresh={commands.refreshEditorData}
+            onGeneratePreview={() => commands.generatePreview(false)}
+            onSyncToForm={() => selectTab('form')}
+            onRequestConfirm={setConfirm}
+          />
+        </div>
+      ) : (
+        <ClusterListView
+          locale={locale}
+          loading={loading}
+          pageError={pageError}
+          rows={rows}
+          filteredRows={filteredRows}
+          query={query}
+          filter={filter}
+          busy={runner.busy}
+          canCreate={!loading && Boolean(schema)}
+          onQueryChange={setQuery}
+          onFilterChange={setFilter}
+          onReload={() => void load()}
+          onCreate={() => session.openEditor(null, emptyCluster(schema?.fields.type?.default))}
+          onOpenDraft={commands.openDraft}
+          onOpenPublished={commands.openPublished}
+        />
+      )}
+
       <ConfirmDialog
         open={Boolean(confirm)}
-        title={confirmationTitle()}
-        description={
-          confirm?.kind === 'draft'
-            ? label('已发布配置会保留。', 'Published configuration will remain.')
-            : undefined
-        }
-        confirmLabel={label('确认', 'Confirm')}
-        cancelLabel={label('取消', 'Cancel')}
+        locale={locale}
+        title={dialogCopy.title}
+        description={dialogCopy.description}
+        confirmLabel={dialogCopy.confirmLabel}
+        cancelLabel={pickText(locale, '取消', 'Cancel')}
+        tone={dialogCopy.tone}
+        busy={Boolean(runner.busy)}
         onConfirm={confirmed}
         onCancel={() => setConfirm(null)}
       />

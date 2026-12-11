@@ -17,8 +17,13 @@
  * under the License.
  */
 
+import { useMemo, useState } from 'react'
+import { ChevronDown, ChevronRight, GitCommitHorizontal, RotateCcw } from 'lucide-react'
 import type { AdminRouteBindingObject, RouteBindingHistoryEntry } from '../../types/api'
-import { routeHistoryChanges } from './RouteBindingHistoryModel'
+import { stringifyRouteBindingYaml } from './RouteBindingEditorModel'
+import { routeHistoryChanges, type RouteHistoryChange } from './RouteBindingHistoryModel'
+import { computeYamlDiff } from './yamlDiff'
+import { YamlDiffView } from './YamlDiffView'
 
 type RouteBindingHistoryListProps = {
   readonly isEnglish: boolean
@@ -30,6 +35,8 @@ type RouteBindingHistoryListProps = {
   readonly includeDeletedAction?: boolean
   readonly onAction: (revision: string) => void
 }
+
+type CommitDetailTab = 'diff' | 'snapshot'
 
 export function RouteBindingHistoryList({
   isEnglish,
@@ -46,13 +53,15 @@ export function RouteBindingHistoryList({
     .reverse()
 
   return (
-    <div className="route-history-list">
-      {revisions.map(({ entry, previous }) => (
-        <RouteBindingHistoryCard
+    <div className="git-history-timeline">
+      {revisions.map(({ entry, previous }, displayIndex) => (
+        <GitCommitRow
           key={entry.revision}
           isEnglish={isEnglish}
           entry={entry}
           previous={previous}
+          isLatest={displayIndex === 0}
+          isLast={displayIndex === revisions.length - 1}
           canRollback={canRollback}
           action={action}
           actionDisabled={actionDisabled}
@@ -65,104 +74,293 @@ export function RouteBindingHistoryList({
   )
 }
 
-type RouteBindingHistoryCardProps = Omit<RouteBindingHistoryListProps, 'entries'> & {
+type GitCommitRowProps = Omit<RouteBindingHistoryListProps, 'entries'> & {
   readonly entry: RouteBindingHistoryEntry
   readonly previous?: RouteBindingHistoryEntry
+  readonly isLatest: boolean
+  readonly isLast: boolean
 }
 
-function RouteBindingHistoryCard({
+function formatEndpointLabel(entry: RouteBindingHistoryEntry): string {
+  const method = entry.object?.spec.entry.method?.toUpperCase() || 'HTTP'
+  const path = entry.object?.spec.entry.path || ''
+  return path ? `${method} ${path}` : method
+}
+
+function formatChangeListMessage(changes: RouteHistoryChange[], isEnglish: boolean): string {
+  if (changes.length === 1) {
+    const [single] = changes
+    return isEnglish
+      ? `Update ${single.field} (${single.before} → ${single.after})`
+      : `修改 ${single.field}（${single.before} → ${single.after}）`
+  }
+  const fields = changes
+    .slice(0, 3)
+    .map((item) => item.field)
+    .join(isEnglish ? ', ' : '、')
+  let suffix = ''
+  if (changes.length > 3) {
+    suffix = isEnglish ? ` +${changes.length - 3}` : ` 等 ${changes.length} 项`
+  }
+  return isEnglish ? `Update ${fields}${suffix}` : `修改 ${fields}${suffix}`
+}
+
+function buildCommitMessage(
+  entry: RouteBindingHistoryEntry,
+  previous: RouteBindingHistoryEntry | undefined,
+  changes: RouteHistoryChange[],
+  isEnglish: boolean,
+): string {
+  if (!entry.object) return isEnglish ? 'Delete API route' : '删除路由'
+  const endpoint = formatEndpointLabel(entry)
+  if (!previous) {
+    return isEnglish ? `Initial publish ${endpoint}` : `首次发布 ${endpoint}`
+  }
+  if (!previous.object) {
+    return isEnglish ? `Republish after deletion (${endpoint})` : `删除后重新发布 ${endpoint}`
+  }
+  if (changes.length === 0) {
+    return isEnglish
+      ? `Republish identical config (same as rev ${previous.revision})`
+      : `重新发布（配置与 rev ${previous.revision} 一致）`
+  }
+  return formatChangeListMessage(changes, isEnglish)
+}
+
+function commitNodeClass(entry: RouteBindingHistoryEntry, isCurrentActive: boolean): string {
+  if (!entry.object) return 'git-node is-deleted'
+  if (isCurrentActive) return 'git-node is-current'
+  return 'git-node'
+}
+
+function historyKindClass(entry: RouteBindingHistoryEntry, isCurrentActive: boolean): string {
+  if (!entry.object) return 'route-history-kind is-deleted'
+  if (isCurrentActive) return 'route-history-kind is-current'
+  return 'route-history-kind'
+}
+
+function historyActionLabel(action: 'rollback' | 'restore', isEnglish: boolean): string {
+  if (action === 'restore') return isEnglish ? 'Restore' : '恢复此版本'
+  return isEnglish ? 'Roll back' : '回滚到此版本'
+}
+
+function historySnapshotLabel(
+  entry: RouteBindingHistoryEntry,
+  previous: RouteBindingHistoryEntry | undefined,
+  isCurrentActive: boolean,
+  isEnglish: boolean,
+): string {
+  if (!entry.object) return isEnglish ? 'Deleted' : '已删除'
+  if (isCurrentActive) return isEnglish ? 'LIVE' : '当前生效'
+  if (!previous) return isEnglish ? 'Initial' : '首次发布'
+  if (!previous.object) return isEnglish ? 'Republished' : '重新发布'
+  return isEnglish ? 'Snapshot' : '发布快照'
+}
+
+function commitActionText(
+  busyRevision: string | null,
+  revision: string,
+  action: 'rollback' | 'restore',
+  isEnglish: boolean,
+): string {
+  if (busyRevision === revision) return isEnglish ? 'Restoring…' : '恢复中…'
+  return historyActionLabel(action, isEnglish)
+}
+
+function GitCommitDetailPanel({
+  isEnglish,
+  entry,
+  changes,
+  detailTab,
+  beforeYaml,
+  afterYaml,
+  diffFilename,
+  onSelectTab,
+}: Readonly<{
+  isEnglish: boolean
+  entry: RouteBindingHistoryEntry
+  changes: RouteHistoryChange[]
+  detailTab: CommitDetailTab
+  beforeYaml: string
+  afterYaml: string
+  diffFilename: string
+  onSelectTab: (tab: CommitDetailTab) => void
+}>) {
+  return (
+    <div className="git-commit-detail">
+      <div className="git-commit-detail-bar">
+        <fieldset
+          className="filters filter-fieldset"
+          aria-label={isEnglish ? 'Commit detail view' : '版本详情视图'}
+        >
+          <button
+            type="button"
+            className={`filter${detailTab === 'diff' ? ' active' : ''}`}
+            onClick={() => onSelectTab('diff')}
+          >
+            {isEnglish ? 'YAML Diff' : '变更 Diff'}
+          </button>
+          {entry.object && (
+            <button
+              type="button"
+              className={`filter${detailTab === 'snapshot' ? ' active' : ''}`}
+              onClick={() => onSelectTab('snapshot')}
+            >
+              {isEnglish ? 'Snapshot' : '完整快照'}
+            </button>
+          )}
+        </fieldset>
+        {changes.length > 0 && (
+          <div className="git-commit-field-chips">
+            {changes.map((change) => (
+              <span className="git-commit-chip" key={change.field}>
+                <strong>{change.field}</strong>
+                <code className="history-val before">{change.before}</code>
+                <span aria-hidden="true">→</span>
+                <code className="history-val after">{change.after}</code>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {detailTab === 'diff' ? (
+        <YamlDiffView
+          beforeYaml={beforeYaml}
+          afterYaml={afterYaml}
+          isEnglish={isEnglish}
+          filename={diffFilename}
+          compact
+        />
+      ) : (
+        <RouteBindingHistorySnapshot object={entry.object} isEnglish={isEnglish} />
+      )}
+    </div>
+  )
+}
+
+function GitCommitRow({
   isEnglish,
   entry,
   previous,
+  isLatest,
+  isLast,
   canRollback,
   action,
   actionDisabled = false,
   busyRevision = null,
   includeDeletedAction = false,
   onAction,
-}: RouteBindingHistoryCardProps) {
+}: GitCommitRowProps) {
+  const [expanded, setExpanded] = useState(isLatest)
+  const [detailTab, setDetailTab] = useState<CommitDetailTab>('diff')
   const language = isEnglish ? 'en-US' : 'zh-CN'
-  const loadingLabel = isEnglish ? 'Restoring…' : '恢复中…'
-  const actionLabel = historyActionLabel(action, isEnglish)
-  const snapshotLabel = historySnapshotLabel(entry, previous, isEnglish)
-  const details = routeHistoryChanges(entry, previous, isEnglish)
-  const showAction = Boolean(entry.object || includeDeletedAction)
+  const isCurrentActive = isLatest && Boolean(entry.object) && action === 'rollback'
+  const actionText = commitActionText(busyRevision, entry.revision, action, isEnglish)
+  const snapshotLabel = historySnapshotLabel(entry, previous, isCurrentActive, isEnglish)
+  const changes = useMemo(
+    () => routeHistoryChanges(entry, previous, isEnglish),
+    [entry, previous, isEnglish],
+  )
+  const commitMessage = buildCommitMessage(entry, previous, changes, isEnglish)
+  const beforeYaml = useMemo(
+    () => (previous?.object ? stringifyRouteBindingYaml(previous.object) : ''),
+    [previous],
+  )
+  const afterYaml = useMemo(
+    () => (entry.object ? stringifyRouteBindingYaml(entry.object) : ''),
+    [entry],
+  )
+  const diffStats = useMemo(
+    () => computeYamlDiff(beforeYaml, afterYaml, 3),
+    [beforeYaml, afterYaml],
+  )
+  const showAction = !isCurrentActive && Boolean(entry.object || includeDeletedAction)
   const disabled = !canRollback || actionDisabled || busyRevision !== null || !showAction
+  const diffFilename = previous
+    ? `rev ${previous.revision} → rev ${entry.revision} · route-binding.yaml`
+    : `rev ${entry.revision} · route-binding.yaml`
 
   return (
-    <article className="route-history-card">
-      <header className="route-history-head">
-        <div className="route-history-heading">
-          <code>rev {entry.revision}</code>
-          <span className={entry.object ? 'route-history-kind' : 'route-history-kind is-deleted'}>
-            {snapshotLabel}
-          </span>
-        </div>
-        <time className="route-history-time" dateTime={entry.publishedAt}>
-          {new Date(entry.publishedAt).toLocaleString(language)}
-        </time>
-      </header>
-
-      <RouteBindingHistorySnapshot object={entry.object} isEnglish={isEnglish} />
-
-      <div className="route-history-changes">
-        <small>{isEnglish ? 'CHANGES FROM PREVIOUS REVISION' : '与上一版本相比'}</small>
-        {details.length > 0 ? (
-          <ul>
-            {details.map((change) => (
-              <li key={change.field}>
-                <strong>{change.field}</strong>
-                <code>{change.before}</code>
-                <span aria-hidden="true">→</span>
-                <code>{change.after}</code>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <span>
-            {isEnglish
-              ? `Same route configuration as revision ${previous?.revision ?? '—'}`
-              : `路由配置与 rev ${previous?.revision ?? '—'} 一致`}
-          </span>
-        )}
+    <div className={`git-commit-item${isLast ? ' is-last' : ''}`}>
+      <div className="git-commit-rail" aria-hidden="true">
+        <span className={commitNodeClass(entry, isCurrentActive)} />
+        {!isLast && <span className="git-rail-line" />}
       </div>
 
-      <footer className="route-history-actions">
-        {entry.object && (
-          <span className="route-history-record-ids">
-            {isEnglish ? 'Resource' : '资源'} {entry.resourceId ?? '—'} ·{' '}
-            {isEnglish ? 'Method' : '方法'} {entry.methodId ?? '—'}
-          </span>
-        )}
-        {showAction && (
+      <article className={`git-commit-card${isCurrentActive ? ' is-current' : ''}`}>
+        <div className="git-commit-row-top">
           <button
-            className="secondary"
             type="button"
-            disabled={disabled}
-            onClick={() => onAction(entry.revision)}
+            className="git-commit-toggle-btn"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((current) => !current)}
           >
-            {busyRevision === entry.revision ? loadingLabel : actionLabel}
+            <span className="git-commit-chevron">
+              {expanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+            </span>
+            <span className="git-commit-main">
+              <span className="git-commit-headline">
+                <code className="git-commit-hash">
+                  <GitCommitHorizontal size={13} />
+                  rev {entry.revision}
+                </code>
+                <span className={historyKindClass(entry, isCurrentActive)}>{snapshotLabel}</span>
+                <strong className="git-commit-title">{commitMessage}</strong>
+              </span>
+              <span className="git-commit-meta">
+                <time dateTime={entry.publishedAt}>
+                  {new Date(entry.publishedAt).toLocaleString(language)}
+                </time>
+                <span className="git-commit-diffstat">
+                  <span className="git-stat-add">+{diffStats.additions}</span>
+                  <span className="git-stat-del">-{diffStats.deletions}</span>
+                </span>
+                {entry.object && (
+                  <span className="route-history-record-ids">
+                    {isEnglish ? 'Resource' : '资源'} {entry.resourceId ?? '—'} ·{' '}
+                    {isEnglish ? 'Method' : '方法'} {entry.methodId ?? '—'}
+                  </span>
+                )}
+              </span>
+            </span>
           </button>
+
+          <div className="git-commit-row-actions">
+            {isCurrentActive && (
+              <span className="route-history-current-note">
+                {isEnglish ? 'Current live' : '当前运行版本'}
+              </span>
+            )}
+            {showAction && (
+              <button
+                className="secondary git-rollback-btn"
+                type="button"
+                disabled={disabled}
+                onClick={() => onAction(entry.revision)}
+              >
+                <RotateCcw size={13} />
+                {actionText}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {expanded && (
+          <GitCommitDetailPanel
+            isEnglish={isEnglish}
+            entry={entry}
+            changes={changes}
+            detailTab={detailTab}
+            beforeYaml={beforeYaml}
+            afterYaml={afterYaml}
+            diffFilename={diffFilename}
+            onSelectTab={setDetailTab}
+          />
         )}
-      </footer>
-    </article>
+      </article>
+    </div>
   )
-}
-
-function historyActionLabel(action: 'rollback' | 'restore', isEnglish: boolean) {
-  if (action === 'restore') return isEnglish ? 'Restore this revision' : '恢复此版本'
-  return isEnglish ? 'Roll back to this revision' : '回滚到此版本'
-}
-
-function historySnapshotLabel(
-  entry: RouteBindingHistoryEntry,
-  previous: RouteBindingHistoryEntry | undefined,
-  isEnglish: boolean,
-) {
-  if (!entry.object) return isEnglish ? 'Route deleted' : '路由已删除'
-  if (!previous) return isEnglish ? 'First publication' : '首次发布'
-  if (!previous.object) return isEnglish ? 'Published after deletion' : '删除后重新发布'
-  return isEnglish ? 'Published snapshot' : '发布快照'
 }
 
 function RouteBindingHistorySnapshot({
@@ -179,11 +377,12 @@ function RouteBindingHistorySnapshot({
   const { spec } = object
   const { invocation, serviceSelection: service, entry, backendRef: backend } = spec
   const parameters = invocation.parameters || []
+  const method = (entry.method || 'HTTP').toUpperCase()
 
   return (
-    <>
-      <div className="route-history-request">
-        <span>{entry.method || 'HTTP'}</span>
+    <div className="route-history-snapshot-body">
+      <div className="route-history-inline-entry">
+        <span className={`method ${method.toLowerCase()}`}>{method}</span>
         <code>{entry.path || '—'}</code>
       </div>
 
@@ -191,7 +390,7 @@ function RouteBindingHistorySnapshot({
         <div className="route-history-detail">
           <small>{isEnglish ? 'DUBBO SERVICE' : 'DUBBO 服务'}</small>
           <strong>{service.application || '—'}</strong>
-          <code>{service.interface || '—'}</code>
+          <code title={service.interface || undefined}>{service.interface || '—'}</code>
         </div>
         <div className="route-history-detail">
           <small>{isEnglish ? 'INVOCATION' : '调用'}</small>
@@ -227,7 +426,7 @@ function RouteBindingHistorySnapshot({
           <span>{isEnglish ? 'No argument mappings' : '无参数映射'}</span>
         )}
       </div>
-    </>
+    </div>
   )
 }
 

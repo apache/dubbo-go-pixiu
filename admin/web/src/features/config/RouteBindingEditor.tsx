@@ -19,7 +19,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { API_STATUS } from '../../app/constants'
-import { Locale, translateText } from '../../i18n'
+import { ConfirmDialog, useToast } from '../../components/ui'
+import { Locale, pickText, translateText } from '../../i18n'
 import { routeBindingApi } from '../../services/route-binding-api'
 import { ApiError } from '../../services/http'
 import type {
@@ -108,8 +109,8 @@ function currentStatusLabel(
 }
 
 function lifecycleStatusLabel(isEnglish: boolean, enabled: boolean) {
-  if (enabled) return isEnglish ? 'Draft enabled' : '草稿启用'
-  return isEnglish ? 'Draft disabled' : '草稿停用'
+  if (enabled) return isEnglish ? 'Enabled' : '已开启'
+  return isEnglish ? 'Paused' : '已关闭'
 }
 
 function publishSuccessMessage(isEnglish: boolean, deleted: boolean) {
@@ -135,6 +136,7 @@ export function RouteBindingEditor({
 }: RouteBindingEditorProps) {
   const isEnglish = locale === 'en-US'
   const tx = (value: string) => translateText(locale, value)
+  const toast = useToast()
   const [mode, setMode] = useState(initialMode)
   const [object, setObject] = useState<AdminRouteBindingObject>(createEmptyObject)
   const [revision, setRevision] = useState(binding?.revision || 0)
@@ -157,6 +159,8 @@ export function RouteBindingEditor({
   const [diffData, setDiffData] = useState<RouteBindingDiff | null>(null)
   const [historyEntries, setHistoryEntries] = useState<RouteBindingHistoryEntry[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
+  const [pendingRollbackRev, setPendingRollbackRev] = useState<string | null>(null)
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
   const hydratedBindingKey = useRef('')
 
   const loadSchema = useCallback(async () => {
@@ -533,20 +537,17 @@ export function RouteBindingEditor({
     }
   }
 
-  const loadDiff = async () => {
-    if (mode === 'create' || dirty) {
-      setActiveTab('form')
-      setNotice({
-        tone: 'error',
-        text: isEnglish ? 'Save the draft before viewing Diff.' : '请先保存草稿，再查看 Diff。',
-      })
+  const loadDiff = async (overrideName?: string) => {
+    const targetName = overrideName ?? object.metadata.name
+    if (!overrideName && (mode === 'create' || dirty)) {
+      setActiveTab('diff')
       return
     }
     setActiveTab('diff')
     setBusy('diff')
     setNotice(null)
     try {
-      setDiffData(await routeBindingApi.diff(object.metadata.name))
+      setDiffData(await routeBindingApi.diff(targetName))
       setIssues([])
     } catch (error: unknown) {
       setIssues(errorIssues(error))
@@ -554,6 +555,12 @@ export function RouteBindingEditor({
     } finally {
       setBusy('')
     }
+  }
+
+  const saveAndLoadDiff = async () => {
+    const saved = await saveDraft()
+    if (!saved) return
+    await loadDiff(saved.object.metadata.name)
   }
 
   const loadHistory = async () => {
@@ -569,27 +576,34 @@ export function RouteBindingEditor({
     }
   }
 
-  const rollbackToRevision = async (historyRevision: string) => {
+  const requestRollback = (historyRevision: string) => {
     if (mode !== 'edit' || dirty || yamlError || !schema) return
+    if (!historyEntries.some((entry) => entry.revision === historyRevision)) return
+    setPendingRollbackRev(historyRevision)
+  }
+
+  const confirmRollback = async () => {
+    if (!pendingRollbackRev || mode !== 'edit' || dirty || yamlError || !schema) return
+    const historyRevision = pendingRollbackRev
     const selected = historyEntries.find((entry) => entry.revision === historyRevision)
-    if (!selected) return
-    let prompt: string
-    if (selected.object) {
-      prompt = isEnglish
-        ? `Publish revision ${historyRevision} again?`
-        : `确认重新发布历史版本 ${historyRevision}？`
-    } else {
-      prompt = isEnglish
-        ? 'This snapshot deletes the route. Continue?'
-        : '该历史快照会删除此路由，确认继续？'
+    if (!selected) {
+      setPendingRollbackRev(null)
+      return
     }
-    if (!window.confirm(prompt)) return
     setBusy('publish')
     setNotice(null)
     try {
       const name = object.metadata.name
       await routeBindingApi.rollback(name, historyRevision, { expectedRevision: revision })
+      setPendingRollbackRev(null)
       if (!selected.object) {
+        toast.success(
+          pickText(
+            locale,
+            `已回滚至删除快照 rev ${historyRevision}`,
+            `Rolled back to deletion rev ${historyRevision}`,
+          ),
+        )
         await onSaved()
         onBack()
         return
@@ -607,14 +621,14 @@ export function RouteBindingEditor({
       setPublished(Boolean(nextStatus.publishedExists && !nextStatus.dirty))
       setHistoryEntries(history)
       setDirty(false)
-      setNotice({
-        tone: 'success',
-        text: isEnglish
-          ? `Rolled back to revision ${historyRevision}.`
-          : `已回滚到历史版本 ${historyRevision}。`,
-      })
+      const msg = isEnglish
+        ? `Rolled back to revision ${historyRevision}.`
+        : `已回滚到历史版本 rev ${historyRevision}。`
+      setNotice({ tone: 'success', text: msg })
+      toast.success(msg)
       await onSaved()
     } catch (error: unknown) {
+      setPendingRollbackRev(null)
       setNotice({ tone: 'error', text: errorMessage(error, tx('回滚失败，请刷新后重试')) })
     } finally {
       setBusy('')
@@ -644,6 +658,25 @@ export function RouteBindingEditor({
     }
   }
 
+  const confirmDeleteRoute = async () => {
+    const name = object.metadata.name.trim()
+    if (!name || busy !== '') return
+    setBusy('delete')
+    setNotice(null)
+    try {
+      await routeBindingApi.remove(name, revision)
+      setDeleteConfirmOpen(false)
+      toast.success(pickText(locale, `路由「${name}」已删除。`, `Route “${name}” deleted.`))
+      onBack()
+    } catch (error: unknown) {
+      const msg = errorMessage(error, isEnglish ? 'Failed to delete route.' : '删除路由失败。')
+      setNotice({ tone: 'error', text: msg })
+      toast.error(msg)
+    } finally {
+      setBusy('')
+    }
+  }
+
   const changeTab = (tab: EditorTab) => {
     setActiveTab(tab)
     if (tab === 'diff' && !diffData) {
@@ -658,6 +691,31 @@ export function RouteBindingEditor({
   }
 
   const issueMessage = (path: string) => issueFor(issues, path)
+  const pendingRollbackEntry = pendingRollbackRev
+    ? historyEntries.find((entry) => entry.revision === pendingRollbackRev)
+    : undefined
+  const rollbackDialogTitle = pendingRollbackEntry?.object
+    ? pickText(
+        locale,
+        `确认回滚到 rev ${pendingRollbackRev}？`,
+        `Roll back to revision ${pendingRollbackRev}?`,
+      )
+    : pickText(
+        locale,
+        `确认回滚至删除快照 rev ${pendingRollbackRev}？`,
+        `Roll back to deletion snapshot ${pendingRollbackRev}?`,
+      )
+  const rollbackDialogDesc = pendingRollbackEntry?.object
+    ? pickText(
+        locale,
+        '回滚会立即将该历史快照重新发布为当前生效配置，并生成一条新的发布历史记录。',
+        'Rolling back republishes this historical snapshot immediately and appends a new history entry.',
+      )
+    : pickText(
+        locale,
+        '该历史快照代表路由已删除状态，继续操作将从当前网关中移除此路由。',
+        'This snapshot represents a deleted route and will remove the route from Pixiu.',
+      )
 
   return (
     <div className="page-resource route-editor-page route-binding-editor">
@@ -690,7 +748,13 @@ export function RouteBindingEditor({
           </button>
         </div>
       )}
-      <RouteEditorTabs isEnglish={isEnglish} activeTab={activeTab} onChange={changeTab} />
+      <RouteEditorTabs
+        isEnglish={isEnglish}
+        activeTab={activeTab}
+        diffCount={diffData?.changes.length}
+        historyCount={historyEntries.length}
+        onChange={changeTab}
+      />
       <RouteEditorContent
         isEnglish={isEnglish}
         loading={loading || schemaLoading || Boolean(schemaError) || !schema}
@@ -699,6 +763,7 @@ export function RouteBindingEditor({
         object={object}
         busy={busy}
         diffData={diffData}
+        needsSaveForDiff={mode === 'create' || dirty}
         previewYaml={previewYaml}
         routeYaml={routeYaml}
         yamlError={yamlError}
@@ -717,14 +782,50 @@ export function RouteBindingEditor({
         onParamUpdate={updateParam}
         onParamRemove={removeParam}
         onEnabledChange={setRouteEnabled}
+        onRequestDelete={mode === 'edit' ? () => setDeleteConfirmOpen(true) : undefined}
         onRefreshDiff={() => void loadDiff()}
+        onSaveAndDiff={() => void saveAndLoadDiff()}
         onApplyYaml={applyYamlToForm}
         onChangeYaml={updateYaml}
         onPreview={() => void preview()}
         historyEntries={historyEntries}
         historyLoading={historyLoading}
         canRollback={mode === 'edit' && !dirty && !yamlError && busy === ''}
-        onRollback={(historyRevision) => void rollbackToRevision(historyRevision)}
+        onRollback={requestRollback}
+      />
+      <ConfirmDialog
+        open={Boolean(pendingRollbackRev)}
+        locale={locale}
+        title={rollbackDialogTitle}
+        description={rollbackDialogDesc}
+        confirmLabel={
+          busy === 'publish'
+            ? pickText(locale, '回滚中…', 'Rolling back…')
+            : pickText(locale, '确认回滚', 'Roll back')
+        }
+        tone={pendingRollbackEntry?.object ? 'primary' : 'danger'}
+        busy={busy === 'publish'}
+        onCancel={() => setPendingRollbackRev(null)}
+        onConfirm={() => void confirmRollback()}
+      />
+      <ConfirmDialog
+        open={deleteConfirmOpen}
+        locale={locale}
+        title={pickText(locale, `确认删除路由「${routeLabel}」？`, `Delete route “${routeLabel}”?`)}
+        description={pickText(
+          locale,
+          '删除后将移除该路由的草稿与已发布配置，发布历史仍会保留以便后续恢复。',
+          'This removes both the draft and published configuration for this route. Published history remains available for recovery.',
+        )}
+        confirmLabel={
+          busy === 'delete'
+            ? pickText(locale, '删除中…', 'Deleting…')
+            : pickText(locale, '确认删除', 'Delete route')
+        }
+        tone="danger"
+        busy={busy === 'delete'}
+        onCancel={() => setDeleteConfirmOpen(false)}
+        onConfirm={() => void confirmDeleteRoute()}
       />
     </div>
   )
