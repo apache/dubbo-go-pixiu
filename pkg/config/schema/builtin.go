@@ -53,7 +53,13 @@ func RegisterBuiltinSchemas(registry *Registry) error {
 	if err := registry.Register(adminListenerSchema()); err != nil {
 		return err
 	}
-	return registry.RegisterValidator(KindAdminListener, validateAdminListener)
+	if err := registry.RegisterValidator(KindAdminListener, validateAdminListener); err != nil {
+		return err
+	}
+	if err := registry.Register(adminPluginGroupSchema()); err != nil {
+		return err
+	}
+	return registry.RegisterValidator(KindAdminPluginGroup, validateAdminPluginGroup)
 }
 
 func adminRouteBindingSchema() ObjectSchema {

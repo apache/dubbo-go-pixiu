@@ -29,7 +29,7 @@ import (
 func TestBuiltinRegistryContainsAdminObjects(t *testing.T) {
 	registry, err := NewBuiltinRegistry()
 	require.NoError(t, err)
-	require.Len(t, registry.List(), 3)
+	require.Len(t, registry.List(), 4)
 
 	_, ok := registry.Lookup(KindAdminCluster)
 	require.True(t, ok)
@@ -39,6 +39,11 @@ func TestBuiltinRegistryContainsAdminObjects(t *testing.T) {
 	assert.Contains(t, listenerSchema.Fields, "address")
 	assert.Contains(t, listenerSchema.Fields, "routes")
 	assert.Contains(t, listenerSchema.Fields, "httpFilters")
+	pluginGroupSchema, ok := registry.Lookup(KindAdminPluginGroup)
+	require.True(t, ok)
+	assert.Equal(t, KindAdminPluginGroup, pluginGroupSchema.Kind)
+	assert.Contains(t, pluginGroupSchema.Fields, "description")
+	assert.Contains(t, pluginGroupSchema.Fields, "httpFilters")
 
 	objectSchema, ok := registry.Lookup(KindAdminRouteBinding)
 	require.True(t, ok)
