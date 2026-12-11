@@ -24,13 +24,11 @@ import (
 )
 
 import (
+	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
+
 	"github.com/stretchr/testify/require"
 
 	"gopkg.in/yaml.v3"
-)
-
-import (
-	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
 )
 
 func validAdminPluginGroup() AdminObject {
@@ -66,7 +64,17 @@ func TestAdminPluginGroupSchemaAndCompile(t *testing.T) {
 	require.Contains(t, suggestions, constant.HTTPRateLimitFilter)
 	require.Contains(t, suggestions, constant.HTTPAuthOPAFilter)
 	require.Contains(t, suggestions, constant.HTTPProxyFilter)
-	require.Equal(t, len(BuiltinHTTPFilterNames()), len(suggestions))
+	require.Contains(t, suggestions, constant.HTTPEventFilter)
+	require.Contains(t, suggestions, constant.HTTPOpenAPIFilter)
+	require.NotContains(t, suggestions, constant.HTTPResponseFilter)
+	require.NotContains(t, suggestions, constant.HTTPTimeoutFilter)
+	builtinNames := BuiltinHTTPFilterNames()
+	require.Equal(t, len(builtinNames), len(suggestions))
+	seenNames := make(map[string]struct{}, len(builtinNames))
+	for _, name := range builtinNames {
+		require.NotContains(t, seenNames, name, "duplicate built-in HTTP filter name %q", name)
+		seenNames[name] = struct{}{}
+	}
 
 	// Mutating a looked-up schema must not mutate the registry.
 	suggestions[0] = "mutated"
