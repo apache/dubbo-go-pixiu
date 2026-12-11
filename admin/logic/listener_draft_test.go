@@ -232,4 +232,61 @@ address:
 	emptyRoutesCompiled, err := schema.CompileAdminListener(registry, testListenerObject("dubbo-gateway", "0.0.0.0", 8899, ""))
 	require.NoError(t, err)
 	require.NoError(t, store.ValidateRuntimeConstraints(ctx, "", emptyRoutesCompiled))
+
+	// Wildcard vs specific address on the same port must be flagged as overlapping.
+	overlapCompiled, err := schema.CompileAdminListener(registry, testListenerObject("specific-8888", "127.0.0.1", 8888, "backend"))
+	require.NoError(t, err)
+	err = store.ValidateRuntimeConstraints(ctx, "", overlapCompiled)
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "spec.address", issues[0].Path)
+	require.Equal(t, "duplicate", issues[0].Code)
+
+	// Distinct specific IPv4 addresses on the same port do not overlap.
+	var loopback legacyconfig.Listener
+	require.NoError(t, yaml.Unmarshal([]byte("name: loopback-9000\naddress:\n  socket-address:\n    address: 127.0.0.1\n    port: 9000\n"), &loopback))
+	seedRuntimeListener(t, kv, store, loopback)
+	peerSpecific, err := schema.CompileAdminListener(registry, testListenerObject("loopback-9000-b", "127.0.0.2", 9000, "backend"))
+	require.NoError(t, err)
+	require.NoError(t, store.ValidateRuntimeConstraints(ctx, "", peerSpecific))
+	wildcardOverlap, err := schema.CompileAdminListener(registry, testListenerObject("wildcard-9000", "0.0.0.0", 9000, "backend"))
+	require.NoError(t, err)
+	err = store.ValidateRuntimeConstraints(ctx, "", wildcardOverlap)
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "spec.address", issues[0].Path)
+}
+
+func TestListenerDiffPreservesDottedFilterConfigKeys(t *testing.T) {
+	store, _, kv := newTestListenerDraftStore(t)
+	var published legacyconfig.Listener
+	require.NoError(t, yaml.Unmarshal([]byte(`name: dotted-keys
+address:
+  socket-address:
+    address: 127.0.0.1
+    port: 8895
+http_filters:
+  - name: dgp.filter.http.custom
+    config:
+      a:
+        b: 1
+      a.b: 2
+`), &published))
+	seedRuntimeListener(t, kv, store, published)
+
+	draft, err := store.CreateFromPublished(context.Background(), "dotted-keys")
+	require.NoError(t, err)
+
+	updatedObj := draft.Object.Clone()
+	filters := updatedObj.Spec["httpFilters"].([]any)
+	cfg := filters[0].(map[string]any)["config"].(map[string]any)
+	cfg["a"].(map[string]any)["b"] = 99
+	_, err = store.UpdateDraft(context.Background(), draft.ID, updatedObj, draft.Revision)
+	require.NoError(t, err)
+
+	diff, err := store.Diff(context.Background(), draft.ID)
+	require.NoError(t, err)
+	require.Equal(t, []ListenerDiffChange{{
+		Path:   "spec.httpFilters[0].config.a.b",
+		Before: float64(1),
+		After:  float64(99),
+	}}, diff.Changes)
 }

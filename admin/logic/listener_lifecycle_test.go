@@ -123,13 +123,16 @@ func TestListenerPublishRejectsNameAddressClusterAndLegacyConflicts(t *testing.T
 	_, err = store.Publish(ctx, emptyRoutesDraft.ID, emptyRoutesDraft.Revision)
 	require.NoError(t, err)
 
-	// Missing cluster is rejected strictly when routes are non-empty.
+	// Missing cluster is rejected strictly when routes are non-empty and exposes structured issues.
 	missingCluster, err := store.CreateDraft(ctx, testListenerObject("bad-ref", "0.0.0.0", 8881, "does-not-exist"))
 	require.NoError(t, err)
 	_, err = store.Publish(ctx, missingCluster.ID, missingCluster.Revision)
 	require.ErrorIs(t, err, ErrListenerClusterNotFound)
+	var issues schema.ValidationErrors
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "spec.routes[0].route.cluster", issues[0].Path)
 
-	// Publish a primary listener and test duplicate name / duplicate address / immutable rename.
+	// Publish a primary listener and test duplicate name / duplicate & overlapping address / immutable rename.
 	primary, err := store.CreateDraft(ctx, testListenerObject("http-primary", "0.0.0.0", 8888, "backend"))
 	require.NoError(t, err)
 	published, err := store.Publish(ctx, primary.ID, primary.Revision)
@@ -139,16 +142,30 @@ func TestListenerPublishRejectsNameAddressClusterAndLegacyConflicts(t *testing.T
 	require.NoError(t, err)
 	_, err = store.Publish(ctx, dupName.ID, dupName.Revision)
 	require.ErrorIs(t, err, ErrListenerNameConflict)
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "metadata.name", issues[0].Path)
 
 	dupAddr, err := store.CreateDraft(ctx, testListenerObject("http-secondary", "0.0.0.0", 8888, "backend"))
 	require.NoError(t, err)
 	_, err = store.Publish(ctx, dupAddr.ID, dupAddr.Revision)
 	require.ErrorIs(t, err, ErrListenerAddressConflict)
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "spec.address", issues[0].Path)
+
+	// Specific address on the same port as published wildcard 0.0.0.0:8888 must also be rejected.
+	overlapAddr, err := store.CreateDraft(ctx, testListenerObject("http-loopback-overlap", "127.0.0.1", 8888, "backend"))
+	require.NoError(t, err)
+	_, err = store.Publish(ctx, overlapAddr.ID, overlapAddr.Revision)
+	require.ErrorIs(t, err, ErrListenerAddressConflict)
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "spec.address", issues[0].Path)
 
 	renamed, err := store.UpdateDraft(ctx, primary.ID, testListenerObject("http-renamed", "0.0.0.0", 8891, "backend"), published.DraftRevision)
 	require.NoError(t, err)
 	_, err = store.Publish(ctx, renamed.ID, renamed.Revision)
 	require.ErrorIs(t, err, ErrListenerNameImmutable)
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "metadata.name", issues[0].Path)
 
 	// Stale draft after legacy WriteListener update fails with publish conflict.
 	fromPublished, err := store.CreateFromPublished(ctx, "http-primary")

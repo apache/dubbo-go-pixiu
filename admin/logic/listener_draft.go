@@ -28,6 +28,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -438,5 +439,44 @@ func flattenListenerObject(object schema.AdminObject, values map[string]any) err
 	if err := json.Unmarshal(encoded, &canonical); err != nil {
 		return fmt.Errorf("decode listener diff object: %w", err)
 	}
-	return flattenAdminObjectValue("", canonical, values)
+	flattenListenerValue("", canonical, values)
+	return nil
+}
+
+func flattenListenerValue(path string, value any, result map[string]any) {
+	switch typed := value.(type) {
+	case map[string]any:
+		if len(typed) == 0 {
+			result[path] = typed
+			return
+		}
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			flattenListenerValue(joinListenerDiffPath(path, key), typed[key], result)
+		}
+	case []any:
+		if len(typed) == 0 {
+			result[path] = typed
+			return
+		}
+		for index, item := range typed {
+			flattenListenerValue(fmt.Sprintf("%s[%d]", path, index), item, result)
+		}
+	default:
+		result[path] = typed
+	}
+}
+
+func joinListenerDiffPath(parent, key string) string {
+	if strings.ContainsAny(key, ".[]\"\\") {
+		return parent + "[" + strconv.Quote(key) + "]"
+	}
+	if parent == "" {
+		return key
+	}
+	return parent + "." + key
 }

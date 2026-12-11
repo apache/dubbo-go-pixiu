@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -83,6 +84,29 @@ func listenerRuntimeDigest(listener legacyconfig.Listener) string {
 	return hex.EncodeToString(sum[:])
 }
 
+type listenerConstraintError struct {
+	sentinel error
+	issues   schema.ValidationErrors
+}
+
+func (e listenerConstraintError) Error() string {
+	return e.sentinel.Error() + ": " + e.issues.Error()
+}
+
+func (e listenerConstraintError) Unwrap() error { return e.sentinel }
+
+func (e listenerConstraintError) As(target any) bool {
+	if out, ok := target.(*schema.ValidationErrors); ok {
+		*out = e.issues
+		return true
+	}
+	return false
+}
+
+func newListenerConstraintError(sentinel error, issues ...schema.ValidationIssue) error {
+	return listenerConstraintError{sentinel: sentinel, issues: schema.ValidationErrors(issues)}
+}
+
 func listenerSocketKey(listener legacyconfig.Listener) string {
 	address := strings.TrimSpace(listener.Address.SocketAddress.Address)
 	port := listener.Address.SocketAddress.Port
@@ -90,6 +114,52 @@ func listenerSocketKey(listener legacyconfig.Listener) string {
 		return ""
 	}
 	return address + ":" + strconv.Itoa(port)
+}
+
+func normalizeListenerHost(raw string) string {
+	host := strings.TrimSpace(raw)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return strings.ToLower(host)
+}
+
+func isIPv4WildcardHost(host string) bool {
+	return host == "0.0.0.0" || host == "*"
+}
+
+func isIPv6WildcardHost(host string, ip net.IP) bool {
+	return host == "::" || (ip != nil && ip.To4() == nil && ip.IsUnspecified())
+}
+
+func isConcreteIPv6Only(ip net.IP) bool {
+	return ip != nil && ip.To4() == nil && !ip.IsUnspecified()
+}
+
+func listenerAddressesOverlap(left, right legacyconfig.Listener) bool {
+	if left.Address.SocketAddress.Port <= 0 || left.Address.SocketAddress.Port != right.Address.SocketAddress.Port {
+		return false
+	}
+	hostA := normalizeListenerHost(left.Address.SocketAddress.Address)
+	hostB := normalizeListenerHost(right.Address.SocketAddress.Address)
+	if hostA == "" || hostB == "" {
+		return false
+	}
+	if hostA == hostB {
+		return true
+	}
+	ipA := net.ParseIP(hostA)
+	ipB := net.ParseIP(hostB)
+	if isIPv6WildcardHost(hostA, ipA) || isIPv6WildcardHost(hostB, ipB) {
+		return true
+	}
+	if isIPv4WildcardHost(hostA) {
+		return !isConcreteIPv6Only(ipB)
+	}
+	if isIPv4WildcardHost(hostB) {
+		return !isConcreteIPv6Only(ipA)
+	}
+	return ipA != nil && ipB != nil && ipA.Equal(ipB)
 }
 
 // ListenerDraftStore shares the same generation key as ClusterDraftStore so
@@ -227,12 +297,12 @@ func checkListenerPeerIssues(sourceName string, target legacyconfig.Listener, li
 				Message: "runtime listener name already exists",
 			})
 		}
-		if !addrDuplicated && targetAddr != "" && listenerSocketKey(entry.listener) == targetAddr {
+		if !addrDuplicated && listenerAddressesOverlap(entry.listener, target) {
 			addrDuplicated = true
 			issues = append(issues, schema.ValidationIssue{
 				Path:    "spec.address",
 				Code:    "duplicate",
-				Message: fmt.Sprintf("runtime listener socket address %q is already in use by listener %q", targetAddr, entry.keyName),
+				Message: fmt.Sprintf("runtime listener socket address %q overlaps with listener %q (%q)", targetAddr, entry.keyName, listenerSocketKey(entry.listener)),
 			})
 		}
 	}
@@ -299,7 +369,11 @@ func (s *ListenerDraftStore) publish(ctx context.Context, draft ListenerDraft, o
 
 func checkListenerPublishGuards(draft ListenerDraft, target legacyconfig.Listener, listeners []listenerRuntimeEntry, clusterNames map[string]struct{}, restoreMissing bool) (*listenerRuntimeEntry, error) {
 	if draft.SourceName != "" && target.Name != draft.SourceName {
-		return nil, fmt.Errorf("%w: %q -> %q", ErrListenerNameImmutable, draft.SourceName, target.Name)
+		return nil, newListenerConstraintError(ErrListenerNameImmutable, schema.ValidationIssue{
+			Path:    "metadata.name",
+			Code:    "immutable",
+			Message: fmt.Sprintf("published listener %q cannot be renamed to %q", draft.SourceName, target.Name),
+		})
 	}
 	source, err := checkListenerPeerConflicts(draft.SourceName, target, listeners)
 	if err != nil {
@@ -325,10 +399,18 @@ func checkListenerPeerConflicts(sourceName string, target legacyconfig.Listener,
 			continue
 		}
 		if entry.keyName == targetName || strings.TrimSpace(entry.listener.Name) == targetName {
-			return nil, fmt.Errorf("%w: %q", ErrListenerNameConflict, targetName)
+			return nil, newListenerConstraintError(ErrListenerNameConflict, schema.ValidationIssue{
+				Path:    "metadata.name",
+				Code:    "duplicate",
+				Message: fmt.Sprintf("runtime listener name %q already exists", targetName),
+			})
 		}
-		if targetAddr != "" && listenerSocketKey(entry.listener) == targetAddr {
-			return nil, fmt.Errorf("%w: %q", ErrListenerAddressConflict, targetAddr)
+		if listenerAddressesOverlap(entry.listener, target) {
+			return nil, newListenerConstraintError(ErrListenerAddressConflict, schema.ValidationIssue{
+				Path:    "spec.address",
+				Code:    "duplicate",
+				Message: fmt.Sprintf("runtime listener socket address %q overlaps with listener %q (%q)", targetAddr, entry.keyName, listenerSocketKey(entry.listener)),
+			})
 		}
 	}
 	return source, nil
@@ -348,11 +430,9 @@ func checkListenerSourceState(draft ListenerDraft, source *listenerRuntimeEntry,
 }
 
 func checkListenerClusterRefs(target legacyconfig.Listener, clusterNames map[string]struct{}) error {
-	for _, route := range target.RouteConfig.Routes {
-		clusterName := strings.TrimSpace(route.Route.Cluster)
-		if _, exists := clusterNames[clusterName]; !exists {
-			return fmt.Errorf("%w: %q", ErrListenerClusterNotFound, clusterName)
-		}
+	issues := checkListenerClusterIssues(target, clusterNames)
+	if len(issues) > 0 {
+		return newListenerConstraintError(ErrListenerClusterNotFound, issues...)
 	}
 	return nil
 }
