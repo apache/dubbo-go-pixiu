@@ -130,8 +130,25 @@ func routers(adminAuth gin.HandlerFunc) *gin.Engine {
 		adminR.GET("/config/api/route/history/list", configInfo.GetRouteBindingHistoryList)
 		adminR.PUT("/config/api/route/rollback", configInfo.RollbackRouteBinding)
 
-		// PluginGroup publication is independent of API route publication.
-		adminR.PUT("/config/api/plugin_group/publish", configInfo.BatchReleasePluginGroup)
+		// PluginGroup lifecycle and compatible CRUD routes.
+		adminR.GET("/config/api/plugin_group/list", configInfo.GetPluginGroupList)
+		adminR.GET("/config/api/plugin_group/detail", configInfo.DetailPluginGroup)
+		adminR.POST("/config/api/plugin_group", configInfo.CreatePluginGroup)
+		adminR.PUT("/config/api/plugin_group", configInfo.UpdatePluginGroup)
+		adminR.DELETE("/config/api/plugin_group", configInfo.DeletePluginGroup)
+		adminR.GET("/config/api/plugin_group/schema", configInfo.GetPluginGroupSchema)
+		adminR.GET("/config/api/plugin_group/draft/list", configInfo.ListPluginGroupDrafts)
+		adminR.GET("/config/api/plugin_group/draft/detail", configInfo.GetPluginGroupDraft)
+		adminR.POST("/config/api/plugin_group/draft", configInfo.CreatePluginGroupDraft)
+		adminR.PUT("/config/api/plugin_group/draft", configInfo.UpdatePluginGroupDraft)
+		adminR.POST("/config/api/plugin_group/validate", configInfo.ValidatePluginGroupDraft)
+		adminR.POST("/config/api/plugin_group/preview", configInfo.PreviewPluginGroupDraft)
+		adminR.GET("/config/api/plugin_group/status", configInfo.GetPluginGroupDraftStatus)
+		adminR.GET("/config/api/plugin_group/diff", configInfo.GetPluginGroupDraftDiff)
+		adminR.PUT("/config/api/plugin_group/publish", configInfo.PublishPluginGroup)
+		adminR.GET("/config/api/plugin_group/history", configInfo.GetPluginGroupHistory)
+		adminR.PUT("/config/api/plugin_group/rollback", configInfo.RollbackPluginGroupDraft)
+		adminR.DELETE("/config/api/plugin_group/draft", configInfo.DeletePluginGroupDraft)
 
 		adminR.GET("/config/api/opa/policy", opa.GetOPAPolicy)
 		adminR.PUT("/config/api/opa/policy", opa.PutOPAPolicy)
