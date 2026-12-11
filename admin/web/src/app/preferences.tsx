@@ -17,7 +17,14 @@
  * under the License.
  */
 
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useState,
+} from 'react'
 import type { Locale } from '../i18n'
 
 export type Theme = 'dark' | 'light'
@@ -65,7 +72,7 @@ export function PreferencesProvider({ children }: { readonly children: React.Rea
   const [theme, setTheme] = useState<Theme>(readInitialTheme)
   const [locale, setLocale] = useState<Locale>(readInitialLocale)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme
     const metaTheme = document.querySelector('meta[name="theme-color"]')
     if (metaTheme) {
@@ -78,7 +85,7 @@ export function PreferencesProvider({ children }: { readonly children: React.Rea
     }
   }, [theme])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.lang = locale
     try {
       localStorage.setItem(LOCALE_STORAGE_KEY, locale)
