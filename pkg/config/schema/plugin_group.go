@@ -49,59 +49,88 @@ type PluginGroup struct {
 	HTTPFilters []PluginGroupFilter `yaml:"http_filters" json:"http_filters"`
 }
 
+// BuiltinHTTPFilterOption describes one built-in HTTP filter offered as an
+// Admin UI suggestion, including any optional Go build tag required by the
+// target Pixiu gateway binary to register the filter.
+type BuiltinHTTPFilterOption struct {
+	Name             string `yaml:"name" json:"name"`
+	RequiresBuildTag string `yaml:"requiresBuildTag,omitempty" json:"requiresBuildTag,omitempty"`
+}
+
 // builtinHTTPFilterCatalog mirrors the HTTP filters that implement and register
 // filter.HttpFilterPlugin under pkg/filter/ so Admin UI suggestions never
 // advertise unimplemented constants. Keeping this list explicit avoids linking
 // the full data-plane filter runtime (and build-tagged wasm packages) into
 // cmd/admin and pkg/config/schema.
-var builtinHTTPFilterCatalog = []string{
-	constant.HTTPProxyFilter,
-	constant.HTTPDubboProxyFilter,
-	constant.HTTPDirectDubboProxyFilter,
-	constant.HTTPApiConfigFilter,
-	constant.HTTPGrpcProxyFilter,
-	constant.HTTPOpenAPIFilter,
-	constant.HTTPCorsFilter,
-	constant.HTTPRateLimitFilter,
-	constant.HTTPCircuitBreakerFilter,
-	constant.HTTPAuthOPAFilter,
-	constant.HTTPAuthJwtFilter,
-	constant.HTTPAuthSamlFilter,
-	constant.HTTPMCPAuthFilter,
-	constant.HTTPAuthorityFilter,
-	constant.HTTPCsrfFilter,
-	constant.HTTPHeaderFilter,
-	constant.HTTPHostFilter,
-	constant.HTTPProxyRewriteFilter,
-	constant.HTTPLoadBalanceFilter,
-	constant.HTTPTrafficFilter,
-	constant.HTTPFailInjectFilter,
-	constant.HTTPEventFilter,
-	constant.HTTPAccessLogFilter,
-	constant.HTTPMetricFilter,
-	constant.HTTPPrometheusMetricFilter,
-	constant.TracingFilter,
-	constant.HTTPWasmFilter,
-	constant.LLMProxyFilter,
-	constant.LLMTokenizerFilter,
-	constant.AIKVCacheFilter,
-	constant.MCPServerFilter,
+var builtinHTTPFilterCatalog = []BuiltinHTTPFilterOption{
+	{Name: constant.HTTPProxyFilter},
+	{Name: constant.HTTPDubboProxyFilter},
+	{Name: constant.HTTPDirectDubboProxyFilter},
+	{Name: constant.HTTPApiConfigFilter},
+	{Name: constant.HTTPGrpcProxyFilter},
+	{Name: constant.HTTPOpenAPIFilter},
+	{Name: constant.HTTPCorsFilter},
+	{Name: constant.HTTPRateLimitFilter},
+	{Name: constant.HTTPCircuitBreakerFilter},
+	{Name: constant.HTTPAuthOPAFilter},
+	{Name: constant.HTTPAuthJwtFilter},
+	{Name: constant.HTTPAuthSamlFilter},
+	{Name: constant.HTTPMCPAuthFilter},
+	{Name: constant.HTTPAuthorityFilter},
+	{Name: constant.HTTPCsrfFilter},
+	{Name: constant.HTTPHeaderFilter},
+	{Name: constant.HTTPHostFilter},
+	{Name: constant.HTTPProxyRewriteFilter},
+	{Name: constant.HTTPLoadBalanceFilter},
+	{Name: constant.HTTPTrafficFilter},
+	{Name: constant.HTTPFailInjectFilter},
+	{Name: constant.HTTPEventFilter},
+	{Name: constant.HTTPAccessLogFilter},
+	{Name: constant.HTTPMetricFilter},
+	{Name: constant.HTTPPrometheusMetricFilter},
+	{Name: constant.TracingFilter},
+	// Registered via pkg/pluginregistry/proxywasm_register.go (//go:build wasm).
+	{Name: constant.HTTPWasmFilter, RequiresBuildTag: "wasm"},
+	{Name: constant.LLMProxyFilter},
+	{Name: constant.LLMTokenizerFilter},
+	{Name: constant.AIKVCacheFilter},
+	{Name: constant.MCPServerFilter},
+}
+
+// BuiltinHTTPFilterCatalog returns a defensive copy of Pixiu's built-in HTTP
+// filter catalog including optional gateway build tag requirements.
+func BuiltinHTTPFilterCatalog() []BuiltinHTTPFilterOption {
+	result := make([]BuiltinHTTPFilterOption, len(builtinHTTPFilterCatalog))
+	copy(result, builtinHTTPFilterCatalog)
+	return result
 }
 
 // BuiltinHTTPFilterNames returns a defensive copy of Pixiu's built-in HTTP
 // filter names offered as UI suggestions for PluginGroup and Listener editors.
 func BuiltinHTTPFilterNames() []string {
 	result := make([]string, len(builtinHTTPFilterCatalog))
-	copy(result, builtinHTTPFilterCatalog)
+	for i, entry := range builtinHTTPFilterCatalog {
+		result[i] = entry.Name
+	}
 	return result
 }
 
 func builtinHTTPFilterSuggestions() []any {
 	suggestions := make([]any, len(builtinHTTPFilterCatalog))
-	for i, name := range builtinHTTPFilterCatalog {
-		suggestions[i] = name
+	for i, entry := range builtinHTTPFilterCatalog {
+		suggestions[i] = entry.Name
 	}
 	return suggestions
+}
+
+func builtinHTTPFilterBuildTags() map[string]any {
+	tags := make(map[string]any)
+	for _, entry := range builtinHTTPFilterCatalog {
+		if entry.RequiresBuildTag != "" {
+			tags[entry.Name] = entry.RequiresBuildTag
+		}
+	}
+	return tags
 }
 
 func adminPluginGroupSchema() ObjectSchema {
@@ -123,13 +152,17 @@ func adminPluginGroupSchema() ObjectSchema {
 					Type: FieldTypeObject,
 					Properties: map[string]*FieldSchema{
 						"name": {
-							Type:     FieldTypeString,
-							Required: true,
+							Type:        FieldTypeString,
+							Required:    true,
+							Description: "HTTP filter plugin name (built-in or custom; filters listed in ui.options.requiresBuildTags require matching gateway build tags)",
 							UI: UIHints{
 								Component:   "text",
 								Order:       10,
 								Placeholder: constant.HTTPCorsFilter,
-								Options:     map[string]any{"suggestions": builtinHTTPFilterSuggestions()},
+								Options: map[string]any{
+									"suggestions":       builtinHTTPFilterSuggestions(),
+									"requiresBuildTags": builtinHTTPFilterBuildTags(),
+								},
 							},
 						},
 						"config": {
