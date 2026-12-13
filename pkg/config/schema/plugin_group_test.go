@@ -71,18 +71,34 @@ func TestAdminPluginGroupSchemaAndCompile(t *testing.T) {
 	require.NotContains(t, suggestions, constant.HTTPResponseFilter)
 	require.NotContains(t, suggestions, constant.HTTPTimeoutFilter)
 	builtinNames := BuiltinHTTPFilterNames()
+	builtinCatalog := BuiltinHTTPFilterCatalog()
 	require.Equal(t, len(builtinNames), len(suggestions))
+	require.Equal(t, len(builtinNames), len(builtinCatalog))
 	seenNames := make(map[string]struct{}, len(builtinNames))
-	for _, name := range builtinNames {
+	for i, name := range builtinNames {
 		require.NotContains(t, seenNames, name, "duplicate built-in HTTP filter name %q", name)
 		seenNames[name] = struct{}{}
+		require.Equal(t, name, builtinCatalog[i].Name)
+		if name == constant.HTTPWasmFilter {
+			require.Equal(t, "wasm", builtinCatalog[i].RequiresBuildTag)
+		} else {
+			require.Empty(t, builtinCatalog[i].RequiresBuildTag)
+		}
 	}
 
-	// Mutating a looked-up schema must not mutate the registry.
+	buildTags, ok := definition.Fields["httpFilters"].Items.Properties["name"].UI.Options["requiresBuildTags"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, map[string]any{constant.HTTPWasmFilter: "wasm"}, buildTags)
+
+	// Mutating a looked-up schema or returned catalog must not mutate the registry.
 	suggestions[0] = "mutated"
+	buildTags[constant.HTTPWasmFilter] = "mutated"
+	builtinCatalog[0].Name = "mutated"
 	unchanged, ok := registry.Lookup(KindAdminPluginGroup)
 	require.True(t, ok)
 	require.Equal(t, constant.HTTPProxyFilter, unchanged.Fields["httpFilters"].Items.Properties["name"].UI.Options["suggestions"].([]any)[0])
+	require.Equal(t, "wasm", unchanged.Fields["httpFilters"].Items.Properties["name"].UI.Options["requiresBuildTags"].(map[string]any)[constant.HTTPWasmFilter])
+	require.Equal(t, constant.HTTPProxyFilter, BuiltinHTTPFilterCatalog()[0].Name)
 
 	input := validAdminPluginGroup()
 	compiled, err := CompileAdminPluginGroup(registry, input)
