@@ -1332,7 +1332,7 @@ func (c *countingReadCloser) Close() error {
 }
 
 type cancelDrivenReadCloser struct {
-	cancelled         <-chan struct{}
+	canceled          <-chan struct{}
 	result            error
 	readStarted       chan struct{}
 	reading           atomic.Bool
@@ -1343,7 +1343,7 @@ type cancelDrivenReadCloser struct {
 func (r *cancelDrivenReadCloser) Read([]byte) (int, error) {
 	r.reading.Store(true)
 	close(r.readStarted)
-	<-r.cancelled
+	<-r.canceled
 	r.reading.Store(false)
 	return 0, r.result
 }
@@ -1390,7 +1390,7 @@ func TestIdleTimeoutReadCloserConcurrentReadClose(t *testing.T) {
 func TestIdleTimeoutReadCloserCancelsBeforeClosingActiveRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	body := &cancelDrivenReadCloser{
-		cancelled:   ctx.Done(),
+		canceled:    ctx.Done(),
 		result:      context.Canceled,
 		readStarted: make(chan struct{}),
 	}
@@ -1412,7 +1412,7 @@ func TestIdleTimeoutReadCloserCancelsBeforeClosingActiveRead(t *testing.T) {
 func TestIdleTimeoutReadCloserDoesNotConvertEOFToTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	body := &cancelDrivenReadCloser{
-		cancelled:   ctx.Done(),
+		canceled:    ctx.Done(),
 		result:      io.EOF,
 		readStarted: make(chan struct{}),
 	}
@@ -1439,7 +1439,7 @@ func TestIdleTimeoutReadCloserReadAfterCloseIsDeterministic(t *testing.T) {
 func TestIdleTimeoutReadCloserTimeoutCancelsBeforeClosingActiveRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	body := &cancelDrivenReadCloser{
-		cancelled: ctx.Done(), result: context.Canceled, readStarted: make(chan struct{}),
+		canceled: ctx.Done(), result: context.Canceled, readStarted: make(chan struct{}),
 	}
 	wrapped := newIdleTimeoutReadCloser(body, 20*time.Millisecond, cancel)
 	defer wrapped.Close()
