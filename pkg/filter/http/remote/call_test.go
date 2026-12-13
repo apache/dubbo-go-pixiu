@@ -269,6 +269,79 @@ func TestHandleClientErrorClassifiesTimeoutsByType(t *testing.T) {
 	}
 }
 
+func TestDecodeClassifiesDubboCallTimeouts(t *testing.T) {
+	tests := []struct {
+		name        string
+		requestType string
+		callErr     error
+		wantStatus  int
+	}{
+		{
+			name:        "dubbo deadline exceeded",
+			requestType: constant.DubboRequest,
+			callErr:     context.DeadlineExceeded,
+			wantStatus:  http.StatusGatewayTimeout,
+		},
+		{
+			name:        "triple wrapped deadline exceeded",
+			requestType: constant.TripleRequest,
+			callErr:     fmt.Errorf("triple invoke failed: %w", context.DeadlineExceeded),
+			wantStatus:  http.StatusGatewayTimeout,
+		},
+		{
+			name:        "dubbo normalized net timeout error",
+			requestType: constant.DubboRequest,
+			callErr:     timeoutTestError{},
+			wantStatus:  http.StatusGatewayTimeout,
+		},
+		{
+			name:        "dubbo timeout text without timeout cause",
+			requestType: constant.DubboRequest,
+			callErr:     errors.New("java.util.concurrent.TimeoutException"),
+			wantStatus:  http.StatusInternalServerError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := &recordingDubboClient{err: tt.callErr}
+			writer := httptest.NewRecorder()
+			ctx := &contexthttp.HttpContext{
+				Timeout: time.Second,
+				Request: httptest.NewRequest(http.MethodPost, "http://example.com/users?name=alice", nil),
+				Writer:  writer,
+			}
+			ctx.API(router.API{
+				Method: config.Method{
+					Timeout:  time.Second,
+					HTTPVerb: http.MethodPost,
+					IntegrationRequest: config.IntegrationRequest{
+						RequestType: tt.requestType,
+						DubboBackendConfig: config.DubboBackendConfig{
+							Interface: "com.demo.UserService",
+							Method:    "SayHello",
+						},
+						MappingParams: []config.MappingParam{
+							{Name: "queryStrings.name", MapTo: "0"},
+						},
+					},
+				},
+			})
+
+			f := &Filter{
+				conf:        filterConfig{DubboProxyConfig: &dubbo.DubboProxyConfig{}},
+				dubboClient: recorder,
+			}
+			status := f.Decode(ctx)
+
+			assert.Equal(t, extfilter.Stop, status)
+			assert.True(t, ctx.LocalReply())
+			assert.Equal(t, tt.wantStatus, writer.Code)
+			require.NotNil(t, recorder.req)
+		})
+	}
+}
+
 func TestFilterFactoryApplyOnlyInitializesDubboClient(t *testing.T) {
 	originalDubboInit := initDubboClient
 	t.Cleanup(func() {
