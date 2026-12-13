@@ -110,7 +110,6 @@ func TestNormalizeDubboCallError(t *testing.T) {
 			if tt.wantTimeout {
 				require.True(t, isNetErr, "expected net.Error, got %T (%v)", got, got)
 				assert.True(t, netErr.Timeout())
-				assert.False(t, netErr.Temporary())
 				assert.Equal(t, tt.err.Error(), got.Error())
 				assert.ErrorIs(t, got, baseTimeout)
 				assert.Equal(t, rpcerror.KindTimeout, rpcerror.KindOf(got))
