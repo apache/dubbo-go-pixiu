@@ -155,16 +155,17 @@ func validateAdminListenerAddress(raw any) []ValidationIssue {
 	if !ok {
 		return nil
 	}
+	const addressPath = "spec.address.address"
 	var issues []ValidationIssue
 	if address, ok := addressObj["address"].(string); ok {
 		trimmed := strings.TrimSpace(address)
 		switch {
 		case trimmed == "":
-			issues = append(issues, issue("spec.address.address", "required", "address is required"))
+			issues = append(issues, issue(addressPath, "required", "address is required"))
 		case trimmed != address:
-			issues = append(issues, issue("spec.address.address", "invalid", "address must not have leading or trailing whitespace"))
+			issues = append(issues, issue(addressPath, "invalid", "address must not have leading or trailing whitespace"))
 		case !isValidListenerAddress(address):
-			issues = append(issues, issue("spec.address.address", "invalid", "address must be a valid IP address or hostname"))
+			issues = append(issues, issue(addressPath, "invalid", "address must be a valid IP address or hostname"))
 		}
 	}
 	if name, ok := addressObj["name"].(string); ok && strings.TrimSpace(name) != name {
