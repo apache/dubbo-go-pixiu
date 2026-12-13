@@ -76,7 +76,6 @@ func adminListenerSchema() ObjectSchema {
 								"prefix": {
 									Type:     FieldTypeString,
 									Required: true,
-									Default:  "/",
 									Pattern:  `^/`,
 									UI:       UIHints{Component: "text", Order: 10, Placeholder: "/"},
 								},

@@ -74,6 +74,7 @@ func TestAdminListenerSchemaAndCompile(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, float64(1), *definition.Fields["address"].Properties["port"].Minimum)
 	require.Equal(t, float64(65535), *definition.Fields["address"].Properties["port"].Maximum)
+	require.Nil(t, definition.Fields["routes"].Items.Properties["match"].Properties["prefix"].Default)
 	*definition.Fields["address"].Properties["port"].Maximum = 10
 	unchanged, ok := registry.Lookup(KindAdminListener)
 	require.True(t, ok)
@@ -141,6 +142,9 @@ func TestAdminListenerValidationPaths(t *testing.T) {
 		{"port 65536", func(o *AdminObject) { o.Spec["address"].(map[string]any)["port"] = 65536 }, "spec.address.port", "maximum"},
 		{"float port", func(o *AdminObject) { o.Spec["address"].(map[string]any)["port"] = 8888.5 }, "spec.address.port", "type"},
 		{"unknown spec field", func(o *AdminObject) { o.Spec["protocol"] = "HTTP" }, "spec.protocol", "unknown"},
+		{"route missing prefix", func(o *AdminObject) {
+			delete(o.Spec["routes"].([]any)[0].(map[string]any)["match"].(map[string]any), "prefix")
+		}, "spec.routes[0].match.prefix", "required"},
 		{"route prefix missing slash", func(o *AdminObject) {
 			o.Spec["routes"].([]any)[0].(map[string]any)["match"].(map[string]any)["prefix"] = "api/v1"
 		}, "spec.routes[0].match.prefix", "pattern"},
