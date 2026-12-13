@@ -741,6 +741,69 @@ func TestStrategyExecuteDiscardsResponseWhenContextEnds(t *testing.T) {
 	}
 }
 
+func TestFilterDecodeForwardsFallbackRateLimitAfterEarlierTimeout(t *testing.T) {
+	const clusterName = "llm-fallback-rate-limit-after-timeout"
+	firstEndpoint := testLLMEndpoint("ep-timeout", 18101)
+	firstEndpoint.LLMMeta.Fallback = true
+	fallbackEndpoint := testLLMEndpoint("ep-rate-limited", 18102)
+	fallbackEndpoint.LLMMeta.Fallback = false
+	clusterManager := server.CreateDefaultClusterManager(&model.Bootstrap{
+		StaticResources: model.StaticResources{Clusters: []*model.ClusterConfig{{
+			Name: clusterName, LbStr: model.LoadBalancerRoundRobin,
+			Endpoints: []*model.Endpoint{firstEndpoint, fallbackEndpoint},
+		}}},
+	})
+
+	const responseBody = `{"error":"rate limited"}`
+	upstreamBody := &countingReadCloser{ReadCloser: io.NopCloser(strings.NewReader(responseBody))}
+	calls := 0
+	f := &Filter{
+		scheme:            "http",
+		strategy:          &Strategy{},
+		clusterManager:    clusterManager,
+		streamIdleTimeout: time.Second,
+		cooldowns:         newCooldownStore(),
+		client: http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return nil, context.DeadlineExceeded
+			}
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Retry-After": {"30"}, "Content-Type": {"application/json"}},
+				Body:       upstreamBody,
+			}, nil
+		})},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	writer := httptest.NewRecorder()
+	hc := &contexthttp.HttpContext{
+		Request: req,
+		Writer:  writer,
+		Route:   &model.RouteAction{Cluster: clusterName},
+		Params:  map[string]any{llmPreferredEndpointIDKey: firstEndpoint.ID},
+	}
+
+	f.Decode(hc)
+
+	assert.Equal(t, 2, calls, "try the fallback endpoint after the first endpoint times out")
+	assert.False(t, hc.LocalReply(), "the earlier endpoint timeout must not replace a later upstream response")
+	assert.Zero(t, writer.Body.Len(), "Decode must leave the upstream response to the response writer")
+	response, ok := hc.SourceResp.(*http.Response)
+	if !assert.True(t, ok, "forward the fallback endpoint's response") {
+		return
+	}
+	assert.Equal(t, http.StatusTooManyRequests, response.StatusCode)
+	assert.Equal(t, "30", response.Header.Get("Retry-After"))
+	assert.Zero(t, upstreamBody.closes.Load(), "keep the body open for the downstream response writer")
+
+	body, err := io.ReadAll(response.Body)
+	assert.NoError(t, err)
+	assert.Equal(t, responseBody, string(body))
+	assert.NoError(t, response.Body.Close())
+	assert.Equal(t, int32(1), upstreamBody.closes.Load(), "the downstream must close the fallback body exactly once")
+}
+
 func TestFilterDecodeMapsExecutionErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

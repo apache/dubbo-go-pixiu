@@ -302,17 +302,26 @@ func (f *Filter) Decode(hc *contexthttp.HttpContext) filter.FilterStatus {
 	// Handle the outcome
 	if err != nil {
 		logger.Infof("[dubbo-go-pixiu] request execution failed after all attempts: %v", err)
+		if resp != nil && hc.Request.Context().Err() == nil {
+			// The joined error may include an earlier failed attempt even when a
+			// later fallback returned a response. Prefer the last response while
+			// the caller's request is still active.
+			hc.SourceResp = resp
+			return filter.Continue
+		}
+		if resp != nil && resp.Body != nil {
+			// Do not retain an upstream response after the caller cancels.
+			_ = resp.Body.Close()
+		}
+
 		var urlErr *url.Error
 		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &urlErr) && urlErr.Timeout()) {
 			errResp := contexthttp.GatewayTimeout.WithError(err)
 			hc.SendLocalReply(errResp.Status, errResp.ToJSON())
-		} else if resp == nil {
-			// This handles errors where no response was ever received (e.g., DNS error, connection refused)
+		} else {
+			// No usable response was received (e.g., DNS error or connection refused).
 			errResp := contexthttp.ServiceUnavailable.WithError(err)
 			hc.SendLocalReply(errResp.Status, errResp.ToJSON())
-		} else {
-			// A response was received, but it was a failure. Pass it along.
-			hc.SourceResp = resp
 		}
 		return filter.Continue // Let the response writer handle the failed response
 	}
