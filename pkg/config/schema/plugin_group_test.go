@@ -60,29 +60,29 @@ func TestAdminPluginGroupSchemaAndCompile(t *testing.T) {
 	definition, ok := registry.Lookup(KindAdminPluginGroup)
 	require.True(t, ok)
 
+	require.False(t, definition.Fields["httpFilters"].Required)
 	suggestions, ok := definition.Fields["httpFilters"].Items.Properties["name"].UI.Options["suggestions"].([]any)
 	require.True(t, ok)
 	require.Contains(t, suggestions, constant.HTTPCorsFilter)
 	require.Contains(t, suggestions, constant.HTTPRateLimitFilter)
 	require.Contains(t, suggestions, constant.HTTPAuthOPAFilter)
 	require.Contains(t, suggestions, constant.HTTPProxyFilter)
-	require.Contains(t, suggestions, constant.HTTPEventFilter)
 	require.Contains(t, suggestions, constant.HTTPOpenAPIFilter)
 	require.NotContains(t, suggestions, constant.HTTPResponseFilter)
 	require.NotContains(t, suggestions, constant.HTTPTimeoutFilter)
-	builtinNames := BuiltinHTTPFilterNames()
+	require.NotContains(t, suggestions, constant.HTTPCircuitBreakerFilter)
+	require.NotContains(t, suggestions, constant.HTTPEventFilter)
 	builtinCatalog := BuiltinHTTPFilterCatalog()
-	require.Equal(t, len(builtinNames), len(suggestions))
-	require.Equal(t, len(builtinNames), len(builtinCatalog))
-	seenNames := make(map[string]struct{}, len(builtinNames))
-	for i, name := range builtinNames {
-		require.NotContains(t, seenNames, name, "duplicate built-in HTTP filter name %q", name)
-		seenNames[name] = struct{}{}
-		require.Equal(t, name, builtinCatalog[i].Name)
-		if name == constant.HTTPWasmFilter {
-			require.Equal(t, "wasm", builtinCatalog[i].RequiresBuildTag)
+	require.Equal(t, len(builtinCatalog), len(suggestions))
+	seenNames := make(map[string]struct{}, len(builtinCatalog))
+	for i, entry := range builtinCatalog {
+		require.NotContains(t, seenNames, entry.Name, "duplicate built-in HTTP filter name %q", entry.Name)
+		seenNames[entry.Name] = struct{}{}
+		require.Equal(t, entry.Name, suggestions[i])
+		if entry.Name == constant.HTTPWasmFilter {
+			require.Equal(t, "wasm", entry.RequiresBuildTag)
 		} else {
-			require.Empty(t, builtinCatalog[i].RequiresBuildTag)
+			require.Empty(t, entry.RequiresBuildTag)
 		}
 	}
 
@@ -142,6 +142,9 @@ func TestAdminPluginGroupValidationPaths(t *testing.T) {
 		{"blank filter name", func(o *AdminObject) {
 			o.Spec["httpFilters"].([]any)[0].(map[string]any)["name"] = " \t "
 		}, "spec.httpFilters[0].name", "required"},
+		{"padded filter name", func(o *AdminObject) {
+			o.Spec["httpFilters"].([]any)[0].(map[string]any)["name"] = " " + constant.HTTPCorsFilter + " "
+		}, "spec.httpFilters[0].name", "invalid"},
 		{"non-object filter config", func(o *AdminObject) {
 			o.Spec["httpFilters"].([]any)[0].(map[string]any)["config"] = "invalid"
 		}, "spec.httpFilters[0].config", "type"},

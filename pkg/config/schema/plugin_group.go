@@ -57,11 +57,11 @@ type BuiltinHTTPFilterOption struct {
 	RequiresBuildTag string `yaml:"requiresBuildTag,omitempty" json:"requiresBuildTag,omitempty"`
 }
 
-// builtinHTTPFilterCatalog mirrors the HTTP filters that implement and register
-// filter.HttpFilterPlugin under pkg/filter/ so Admin UI suggestions never
-// advertise unimplemented constants. Keeping this list explicit avoids linking
-// the full data-plane filter runtime (and build-tagged wasm packages) into
-// cmd/admin and pkg/config/schema.
+// builtinHTTPFilterCatalog mirrors the HTTP filters registered by
+// pkg/pluginregistry/ (guarded by pkg/pluginregistry/builtin_catalog_test.go)
+// so Admin UI suggestions only advertise filters actually linked into cmd/pixiu.
+// Keeping this list explicit avoids linking the full data-plane filter runtime
+// (and build-tagged wasm packages) into cmd/admin and pkg/config/schema.
 var builtinHTTPFilterCatalog = []BuiltinHTTPFilterOption{
 	{Name: constant.HTTPProxyFilter},
 	{Name: constant.HTTPDubboProxyFilter},
@@ -71,7 +71,6 @@ var builtinHTTPFilterCatalog = []BuiltinHTTPFilterOption{
 	{Name: constant.HTTPOpenAPIFilter},
 	{Name: constant.HTTPCorsFilter},
 	{Name: constant.HTTPRateLimitFilter},
-	{Name: constant.HTTPCircuitBreakerFilter},
 	{Name: constant.HTTPAuthOPAFilter},
 	{Name: constant.HTTPAuthJwtFilter},
 	{Name: constant.HTTPAuthSamlFilter},
@@ -84,7 +83,6 @@ var builtinHTTPFilterCatalog = []BuiltinHTTPFilterOption{
 	{Name: constant.HTTPLoadBalanceFilter},
 	{Name: constant.HTTPTrafficFilter},
 	{Name: constant.HTTPFailInjectFilter},
-	{Name: constant.HTTPEventFilter},
 	{Name: constant.HTTPAccessLogFilter},
 	{Name: constant.HTTPMetricFilter},
 	{Name: constant.HTTPPrometheusMetricFilter},
@@ -102,16 +100,6 @@ var builtinHTTPFilterCatalog = []BuiltinHTTPFilterOption{
 func BuiltinHTTPFilterCatalog() []BuiltinHTTPFilterOption {
 	result := make([]BuiltinHTTPFilterOption, len(builtinHTTPFilterCatalog))
 	copy(result, builtinHTTPFilterCatalog)
-	return result
-}
-
-// BuiltinHTTPFilterNames returns a defensive copy of Pixiu's built-in HTTP
-// filter names offered as UI suggestions for PluginGroup and Listener editors.
-func BuiltinHTTPFilterNames() []string {
-	result := make([]string, len(builtinHTTPFilterCatalog))
-	for i, entry := range builtinHTTPFilterCatalog {
-		result[i] = entry.Name
-	}
 	return result
 }
 
@@ -145,7 +133,6 @@ func adminPluginGroupSchema() ObjectSchema {
 			},
 			"httpFilters": {
 				Type:        FieldTypeArray,
-				Required:    true,
 				Default:     []any{},
 				Description: "Ordered HTTP filters that Listeners can pick individually or as a whole group",
 				Items: &FieldSchema{
@@ -220,9 +207,15 @@ func validateAdminPluginGroupFilter(index int, item any) []ValidationIssue {
 		return nil
 	}
 	var issues []ValidationIssue
-	if name, ok := filterItem["name"].(string); ok && strings.TrimSpace(name) == "" {
+	if name, ok := filterItem["name"].(string); ok {
+		trimmed := strings.TrimSpace(name)
 		path := fmt.Sprintf("spec.httpFilters[%d].name", index)
-		issues = append(issues, issue(path, "required", "filter name is required"))
+		switch {
+		case trimmed == "":
+			issues = append(issues, issue(path, "required", "filter name is required"))
+		case trimmed != name:
+			issues = append(issues, issue(path, "invalid", "filter name must not have leading or trailing whitespace"))
+		}
 	}
 	cfg, exists := filterItem["config"]
 	if !exists || cfg == nil {
@@ -313,7 +306,7 @@ func CompileAdminPluginGroup(registry *Registry, object AdminObject) (CompiledPl
 
 func buildPersistedPluginGroup(normalized AdminObject) PluginGroup {
 	group := PluginGroup{
-		Name: strings.TrimSpace(normalized.Metadata.Name),
+		Name: normalized.Metadata.Name,
 	}
 	if desc, ok := normalized.Spec["description"].(string); ok {
 		group.Description = strings.TrimSpace(desc)
@@ -323,7 +316,7 @@ func buildPersistedPluginGroup(normalized AdminObject) PluginGroup {
 	for _, item := range rawFilters {
 		entry := item.(map[string]any)
 		filter := PluginGroupFilter{
-			Name: strings.TrimSpace(entry["name"].(string)),
+			Name: entry["name"].(string),
 		}
 		if cfg, exists := entry["config"]; exists && cfg != nil {
 			filter.Config = copyutil.CloneJSONLike(cfg)
