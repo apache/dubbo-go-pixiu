@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -51,6 +52,10 @@ const (
 	cooldownStoreSweepLoadFactorPercent = 90
 	cooldownStoreSweepAfter             = time.Second
 	cooldownStoreSweepAt                = maxCooldownStoreEntries * cooldownStoreSweepLoadFactorPercent / 100
+	defaultDialTimeout                  = 30 * time.Second
+	defaultTLSHandshakeTimeout          = 10 * time.Second
+	defaultIdleConnTimeout              = 90 * time.Second
+	defaultExpectContinueTimeout        = time.Second
 	// LLMUnhealthyKey is kept for downstream compatibility.
 	//
 	// Deprecated: runtime LLM health is now tracked outside endpoint metadata.
@@ -107,13 +112,19 @@ type (
 	// Config describes the top-level configuration for the filter.
 	// Note: Strategy-specific configurations are now defined on the endpoints.
 	Config struct {
-		Timeout               time.Duration `yaml:"timeout" json:"timeout,omitempty"`
+		// Timeout bounds complete requests, including response-body reads, when no
+		// granular streaming timeout is configured. Setting ResponseHeaderTimeout or
+		// StreamIdleTimeout disables this deadline so long-lived streams can complete.
+		Timeout time.Duration `yaml:"timeout" json:"timeout,omitempty"`
+		// ResponseHeaderTimeout bounds waiting for upstream response headers.
 		ResponseHeaderTimeout time.Duration `yaml:"responseHeaderTimeout" json:"responseHeaderTimeout,omitempty"`
-		StreamIdleTimeout     time.Duration `yaml:"streamIdleTimeout" json:"streamIdleTimeout,omitempty"`
-		MaxIdleConns          int           `yaml:"maxIdleConns" json:"maxIdleConns,omitempty"`
-		MaxIdleConnsPerHost   int           `yaml:"maxIdleConnsPerHost" json:"maxIdleConnsPerHost,omitempty"`
-		MaxConnsPerHost       int           `yaml:"maxConnsPerHost" json:"maxConnsPerHost,omitempty"`
-		Scheme                string        `yaml:"scheme" json:"scheme,omitempty" default:"http"`
+		// StreamIdleTimeout bounds a blocked read from an upstream response body.
+		// When set without ResponseHeaderTimeout, it is also used as the header-wait bound.
+		StreamIdleTimeout   time.Duration `yaml:"streamIdleTimeout" json:"streamIdleTimeout,omitempty"`
+		MaxIdleConns        int           `yaml:"maxIdleConns" json:"maxIdleConns,omitempty"`
+		MaxIdleConnsPerHost int           `yaml:"maxIdleConnsPerHost" json:"maxIdleConnsPerHost,omitempty"`
+		MaxConnsPerHost     int           `yaml:"maxConnsPerHost" json:"maxConnsPerHost,omitempty"`
+		Scheme              string        `yaml:"scheme" json:"scheme,omitempty" default:"http"`
 	}
 
 	RequestExecutor struct {
@@ -210,17 +221,35 @@ func (factory *FilterFactory) Apply() error {
 	factory.cfg.Scheme = scheme
 
 	cfg := factory.cfg
+	if cfg.Timeout < 0 || cfg.ResponseHeaderTimeout < 0 || cfg.StreamIdleTimeout < 0 {
+		return fmt.Errorf("%s: timeout values must not be negative", Kind)
+	}
+
+	responseHeaderTimeout := cfg.ResponseHeaderTimeout
+	if responseHeaderTimeout == 0 && cfg.StreamIdleTimeout > 0 {
+		responseHeaderTimeout = cfg.StreamIdleTimeout
+	}
+
 	clientTimeout := cfg.Timeout
 	if cfg.ResponseHeaderTimeout > 0 || cfg.StreamIdleTimeout > 0 {
 		clientTimeout = 0
 	}
+
+	dialer := &net.Dialer{
+		Timeout:   defaultDialTimeout,
+		KeepAlive: defaultDialTimeout,
+	}
 	factory.client = http.Client{
 		Timeout: clientTimeout,
 		Transport: &http.Transport{
+			DialContext:           dialer.DialContext,
+			TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
+			IdleConnTimeout:       defaultIdleConnTimeout,
+			ExpectContinueTimeout: defaultExpectContinueTimeout,
 			MaxIdleConns:          cfg.MaxIdleConns,
 			MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
 			MaxConnsPerHost:       cfg.MaxConnsPerHost,
-			ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
+			ResponseHeaderTimeout: responseHeaderTimeout,
 		},
 	}
 	return nil
@@ -274,7 +303,7 @@ func (f *Filter) Decode(hc *contexthttp.HttpContext) filter.FilterStatus {
 	if err != nil {
 		logger.Infof("[dubbo-go-pixiu] request execution failed after all attempts: %v", err)
 		var urlErr *url.Error
-		if errors.As(err, &urlErr) && urlErr.Timeout() {
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &urlErr) && urlErr.Timeout()) {
 			errResp := contexthttp.GatewayTimeout.WithError(err)
 			hc.SendLocalReply(errResp.Status, errResp.ToJSON())
 		} else if resp == nil {
@@ -365,6 +394,10 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 		problems []error
 	)
 
+	if executor.hc.Params == nil {
+		executor.hc.Params = make(map[string]any)
+	}
+
 	// 1. Pick initial endpoint from the cluster based on load balancing.
 	endpoint := executor.clusterManager.PickEndpoint(executor.clusterName, executor.hc)
 	if preferred := getPreferredEndpointID(executor.hc); preferred != "" {
@@ -375,13 +408,8 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 
 	// 2. The main fallback loop. It continues as long as we have a valid endpoint to try.
 	for endpoint != nil {
-		if ctxErr := executor.hc.Request.Context().Err(); ctxErr != nil {
-			problems = append(problems, ctxErr)
-			err = ctxErr
+		if executor.hc.Request.Context().Err() != nil {
 			break
-		}
-		if executor.hc.Params == nil {
-			executor.hc.Params = make(map[string]any)
 		}
 
 		logger.Debugf("[dubbo-go-pixiu] client attempting endpoint [%s: %v]", endpoint.ID, endpoint.Address.GetAddress())
@@ -406,10 +434,8 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 
 		// 5. The retry loop for the current endpoint.
 		canceled := false
-		for retryPolicy.Attempt() {
-			if ctxErr := executor.hc.Request.Context().Err(); ctxErr != nil {
-				problems = append(problems, ctxErr)
-				err = ctxErr
+		for executor.hc.Request.Context().Err() == nil && retryPolicy.Attempt() {
+			if executor.hc.Request.Context().Err() != nil {
 				canceled = true
 				break
 			}
@@ -422,6 +448,17 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 				break
 			}
 
+			var cancelAttempt context.CancelFunc
+			if executor.filter.streamIdleTimeout > 0 {
+				var attemptCtx context.Context
+				attemptCtx, cancelAttempt = context.WithCancel(req.Context())
+				req = req.WithContext(attemptCtx)
+			}
+			// Keep the last failure response available until another attempt is
+			// ready. A skipped fallback must not discard the final upstream body.
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			resp, err = executor.filter.client.Do(req)
 
 			attempt := UpstreamAttempt{
@@ -431,6 +468,11 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 			}
 
 			if err != nil {
+				if cancelAttempt != nil {
+					cancelAttempt()
+				}
+				// Client.Do already closes a non-nil body returned with an error.
+				resp = nil
 				logger.Warnf("[dubbo-go-pixiu] request to endpoint [%s: %v] failed: %v", endpoint.ID, endpoint.Address.GetAddress(), err)
 				problems = append(problems, fmt.Errorf("endpoint [%s: %v] retry: request error: %w", endpoint.ID, endpoint.Address.GetAddress(), err))
 				attempt.Success = false
@@ -442,14 +484,18 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 				break
 			}
 
+			if executor.filter.streamIdleTimeout > 0 && resp.Body != nil {
+				// The response body owns the attempt's cancellation function.
+				resp.Body = newIdleTimeoutReadCloser(resp.Body, executor.filter.streamIdleTimeout, cancelAttempt)
+			} else if cancelAttempt != nil {
+				cancelAttempt()
+			}
+
 			attempt.StatusCode = resp.StatusCode
 			if util.IsHTTPRespSuccessful(resp.StatusCode) {
 				attempt.Success = true
 				attempts = append(attempts, attempt)
 				executor.hc.Params[LLMUpstreamAttemptsKey] = attempts
-				if executor.filter.streamIdleTimeout > 0 && resp.Body != nil {
-					resp.Body = newIdleTimeoutReadCloser(resp.Body, executor.filter.streamIdleTimeout)
-				}
 				return resp, nil
 			}
 
@@ -462,7 +508,7 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 				endpoint.ID, endpoint.Address.GetAddress(), err, resp.Status)
 		}
 
-		if canceled {
+		if canceled || executor.hc.Request.Context().Err() != nil {
 			break
 		}
 
@@ -470,6 +516,16 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 		// Get the next endpoint for fallback. The loop will terminate if it's nil.
 		executor.markEndpointCooldown(endpoint)
 		endpoint = getNextFallbackEndpoint(endpoint, executor)
+	}
+
+	// Cancellation invalidates any response retained from an earlier attempt.
+	if ctxErr := executor.hc.Request.Context().Err(); ctxErr != nil {
+		problems = append(problems, ctxErr)
+		err = ctxErr
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		resp = nil
 	}
 
 	// 7. If we've exited the loop, all attempts and fallbacks have failed.
@@ -676,22 +732,32 @@ func getNextFallbackEndpoint(currentEndpoint *model.Endpoint, executor *RequestE
 	return nextEndpoint
 }
 
+// idleTimeoutReadCloser cancels the upstream request to interrupt a blocked
+// Read. The cancel function must belong to that request and unblock its body.
+// Close is serialized with Read, including transport wrappers such as gzip.
 type idleTimeoutReadCloser struct {
 	body    io.ReadCloser
 	timeout time.Duration
+	cancel  context.CancelFunc
 
-	mu        sync.Mutex
-	timer     *time.Timer
-	closed    bool
-	timedOut  bool
-	closeOnce sync.Once
-	closeErr  error
+	readMu sync.Mutex
+	mu     sync.Mutex
+	timer  *time.Timer
+	// readDeadline is zero while no body read is in progress. Checking it in
+	// expire also makes a callback from an earlier read harmless after Reset.
+	readDeadline time.Time
+	closed       bool
+	timedOut     bool
+	eof          bool
+	closeOnce    sync.Once
+	closeErr     error
 }
 
-func newIdleTimeoutReadCloser(body io.ReadCloser, timeout time.Duration) io.ReadCloser {
+func newIdleTimeoutReadCloser(body io.ReadCloser, timeout time.Duration, cancel context.CancelFunc) io.ReadCloser {
 	return &idleTimeoutReadCloser{
 		body:    body,
 		timeout: timeout,
+		cancel:  cancel,
 	}
 }
 
@@ -702,40 +768,82 @@ func (r *idleTimeoutReadCloser) closeBody() error {
 	return r.closeErr
 }
 
+func (r *idleTimeoutReadCloser) timeoutError() error {
+	return fmt.Errorf("stream idle timeout after %s: %w", r.timeout, context.DeadlineExceeded)
+}
+
+func (r *idleTimeoutReadCloser) expire() {
+	r.mu.Lock()
+	if r.closed || r.timedOut || r.readDeadline.IsZero() {
+		r.mu.Unlock()
+		return
+	}
+	if remaining := time.Until(r.readDeadline); remaining > 0 {
+		r.timer.Reset(remaining)
+		r.mu.Unlock()
+		return
+	}
+	r.timedOut = true
+	r.readDeadline = time.Time{}
+	r.mu.Unlock()
+	r.cancel()
+}
+
 func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
+	r.readMu.Lock()
+	defer r.readMu.Unlock()
+
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return r.body.Read(p)
+		return 0, net.ErrClosed
 	}
-	var timer *time.Timer
-	timer = time.AfterFunc(r.timeout, func() {
-		r.mu.Lock()
-		if r.closed || r.timer != timer {
-			r.mu.Unlock()
-			return
-		}
-		r.timedOut = true
-		r.timer = nil
+	if r.eof {
 		r.mu.Unlock()
-		_ = r.closeBody()
-	})
-	r.timer = timer
+		return 0, io.EOF
+	}
+	if r.timedOut {
+		r.mu.Unlock()
+		return 0, r.timeoutError()
+	}
+	if len(p) == 0 {
+		r.mu.Unlock()
+		return 0, nil
+	}
+
+	r.readDeadline = time.Now().Add(r.timeout)
+	if r.timer == nil {
+		r.timer = time.AfterFunc(r.timeout, r.expire)
+	} else {
+		r.timer.Reset(r.timeout)
+	}
 	r.mu.Unlock()
 
 	n, err := r.body.Read(p)
 
 	r.mu.Lock()
-	if r.timer == timer {
-		r.timer = nil
+	r.readDeadline = time.Time{}
+	r.timer.Stop()
+	if err == io.EOF {
+		// EOF is definitive completion, even if the idle timer expired while
+		// this read was finishing. Preserve it on subsequent reads as well.
+		r.eof = true
 	}
 	timedOut := r.timedOut
 	closed := r.closed
 	r.mu.Unlock()
-	timer.Stop()
 
-	if err != nil && timedOut && !closed {
-		return n, fmt.Errorf("stream idle timeout after %s: %w", r.timeout, err)
+	if closed || timedOut {
+		// Cancel before Close even if expire has not yet called cancel. The
+		// underlying Read has returned and cannot race with body.Close here.
+		r.cancel()
+		_ = r.closeBody()
+	}
+	if closed {
+		return n, net.ErrClosed
+	}
+	if timedOut && err != io.EOF {
+		return n, r.timeoutError()
 	}
 	return n, err
 }
@@ -743,11 +851,16 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 func (r *idleTimeoutReadCloser) Close() error {
 	r.mu.Lock()
 	r.closed = true
-	timer := r.timer
-	r.timer = nil
-	r.mu.Unlock()
-	if timer != nil {
-		timer.Stop()
+	r.readDeadline = time.Time{}
+	if r.timer != nil {
+		r.timer.Stop()
 	}
+	r.mu.Unlock()
+
+	// Cancellation must unblock the active transport Read before Close waits
+	// for it. Neither the timer nor Close calls body.Close concurrently with it.
+	r.cancel()
+	r.readMu.Lock()
+	defer r.readMu.Unlock()
 	return r.closeBody()
 }
