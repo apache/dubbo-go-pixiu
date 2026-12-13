@@ -17,10 +17,22 @@
  * under the License.
  */
 
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useState,
+} from 'react'
 import type { Locale } from '../i18n'
 
 export type Theme = 'dark' | 'light'
+
+export const THEME_COLORS: Readonly<Record<Theme, string>> = {
+  dark: '#0f1417',
+  light: '#f4f6f8',
+}
 
 const THEME_STORAGE_KEY = 'pixiu_theme'
 const LOCALE_STORAGE_KEY = 'pixiu_locale'
@@ -60,11 +72,11 @@ export function PreferencesProvider({ children }: { readonly children: React.Rea
   const [theme, setTheme] = useState<Theme>(readInitialTheme)
   const [locale, setLocale] = useState<Locale>(readInitialLocale)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme
     const metaTheme = document.querySelector('meta[name="theme-color"]')
     if (metaTheme) {
-      metaTheme.setAttribute('content', theme === 'dark' ? '#0f1417' : '#f4f6f8')
+      metaTheme.setAttribute('content', THEME_COLORS[theme])
     }
     try {
       localStorage.setItem(THEME_STORAGE_KEY, theme)
@@ -73,7 +85,7 @@ export function PreferencesProvider({ children }: { readonly children: React.Rea
     }
   }, [theme])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.lang = locale
     try {
       localStorage.setItem(LOCALE_STORAGE_KEY, locale)
@@ -105,4 +117,9 @@ export function usePreferences(): PreferencesContextValue {
     throw new Error('usePreferences must be used within PreferencesProvider')
   }
   return ctx
+}
+
+export function useOptionalLocale(): Locale {
+  const ctx = useContext(PreferencesContext)
+  return ctx ? ctx.locale : 'zh-CN'
 }

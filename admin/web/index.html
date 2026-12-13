@@ -1,9 +1,26 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#101416" />
+    <meta name="theme-color" content="#0f1417" />
+    <script>
+      ;(() => {
+        try {
+          const savedTheme = localStorage.getItem('pixiu_theme')
+          const theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'dark'
+          document.documentElement.dataset.theme = theme
+          const meta = document.querySelector('meta[name="theme-color"]')
+          if (meta) meta.setAttribute('content', theme === 'light' ? '#f4f6f8' : '#0f1417')
+          const savedLocale = localStorage.getItem('pixiu_locale')
+          if (savedLocale === 'zh-CN' || savedLocale === 'en-US') {
+            document.documentElement.lang = savedLocale
+          }
+        } catch {
+          document.documentElement.dataset.theme = 'dark'
+        }
+      })()
+    </script>
     <title>Pixiu Gateway Admin</title>
   </head>
   <body>
