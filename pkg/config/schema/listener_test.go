@@ -138,6 +138,13 @@ func TestAdminListenerValidationPaths(t *testing.T) {
 		{"padded name", func(o *AdminObject) { o.Metadata.Name = " http-8888 " }, "metadata.name", "invalid"},
 		{"missing address", func(o *AdminObject) { delete(o.Spec, "address") }, "spec.address", "required"},
 		{"blank socket address", func(o *AdminObject) { o.Spec["address"].(map[string]any)["address"] = " \t " }, "spec.address.address", "required"},
+		{"padded socket address", func(o *AdminObject) { o.Spec["address"].(map[string]any)["address"] = " 127.0.0.1 " }, "spec.address.address", "invalid"},
+		{"socket address with port", func(o *AdminObject) { o.Spec["address"].(map[string]any)["address"] = "0.0.0.0:8080" }, "spec.address.address", "invalid"},
+		{"socket address with bracketed ipv6 port", func(o *AdminObject) { o.Spec["address"].(map[string]any)["address"] = "[::1]:8080" }, "spec.address.address", "invalid"},
+		{"socket address invalid chars", func(o *AdminObject) { o.Spec["address"].(map[string]any)["address"] = "not an ip!" }, "spec.address.address", "invalid"},
+		{"socket address invalid ipv4 digits", func(o *AdminObject) { o.Spec["address"].(map[string]any)["address"] = "999.999.999.999" }, "spec.address.address", "invalid"},
+		{"socket address invalid hostname hyphen", func(o *AdminObject) { o.Spec["address"].(map[string]any)["address"] = "-bad.host" }, "spec.address.address", "invalid"},
+		{"padded address name", func(o *AdminObject) { o.Spec["address"].(map[string]any)["name"] = " http " }, "spec.address.name", "invalid"},
 		{"port 0", func(o *AdminObject) { o.Spec["address"].(map[string]any)["port"] = 0 }, "spec.address.port", "minimum"},
 		{"port 65536", func(o *AdminObject) { o.Spec["address"].(map[string]any)["port"] = 65536 }, "spec.address.port", "maximum"},
 		{"float port", func(o *AdminObject) { o.Spec["address"].(map[string]any)["port"] = 8888.5 }, "spec.address.port", "type"},
@@ -151,6 +158,9 @@ func TestAdminListenerValidationPaths(t *testing.T) {
 		{"route blank cluster", func(o *AdminObject) {
 			o.Spec["routes"].([]any)[0].(map[string]any)["route"].(map[string]any)["cluster"] = "   "
 		}, "spec.routes[0].route.cluster", "required"},
+		{"route padded cluster", func(o *AdminObject) {
+			o.Spec["routes"].([]any)[0].(map[string]any)["route"].(map[string]any)["cluster"] = " user-provider "
+		}, "spec.routes[0].route.cluster", "invalid"},
 		{"route status code low", func(o *AdminObject) {
 			o.Spec["routes"].([]any)[0].(map[string]any)["route"].(map[string]any)["clusterNotFoundResponseCode"] = 99
 		}, "spec.routes[0].route.clusterNotFoundResponseCode", "minimum"},
@@ -160,6 +170,9 @@ func TestAdminListenerValidationPaths(t *testing.T) {
 		{"filter blank name", func(o *AdminObject) {
 			o.Spec["httpFilters"].([]any)[0].(map[string]any)["name"] = " "
 		}, "spec.httpFilters[0].name", "required"},
+		{"filter padded name", func(o *AdminObject) {
+			o.Spec["httpFilters"].([]any)[0].(map[string]any)["name"] = " dgp.filter.http.httpproxy "
+		}, "spec.httpFilters[0].name", "invalid"},
 		{"filter non-object config", func(o *AdminObject) {
 			o.Spec["httpFilters"].([]any)[0].(map[string]any)["config"] = "invalid"
 		}, "spec.httpFilters[0].config", "type"},
@@ -176,6 +189,17 @@ func TestAdminListenerValidationPaths(t *testing.T) {
 			var issues ValidationErrors
 			require.True(t, errors.As(err, &issues), "expected field-level validation error: %v", err)
 			require.NotEmpty(t, findIssueMessage(issues, tc.path, tc.code), "expected message at %s (%s): %+v", tc.path, tc.code, issues)
+		})
+	}
+
+	// Valid IPv4, IPv6, and hostnames all compile cleanly.
+	for _, validAddr := range []string{"0.0.0.0", "127.0.0.1", "::", "::1", "2001:db8::1", "localhost", "gateway-01.internal"} {
+		t.Run("valid address "+validAddr, func(t *testing.T) {
+			obj := validAdminListener()
+			obj.Spec["address"].(map[string]any)["address"] = validAddr
+			compiledAddr, compileErr := CompileAdminListener(registry, obj)
+			require.NoError(t, compileErr)
+			require.Equal(t, validAddr, compiledAddr.Listener.Address.SocketAddress.Address)
 		})
 	}
 
@@ -214,7 +238,7 @@ http_filters:
         address: 127.0.0.1:2379
         api_config_path: /pixiu/config/api
 `)
-	object, err := DecodeLegacyListenerYAML(input)
+	object, err := decodeLegacyListenerYAML(input)
 	require.NoError(t, err)
 	compiled, err := CompileAdminListener(registry, object)
 	require.NoError(t, err)
@@ -225,13 +249,13 @@ http_filters:
 
 	preview, err := compiled.PreviewYAML()
 	require.NoError(t, err)
-	previewObject, err := DecodeLegacyListenerYAML(preview)
+	previewObject, err := decodeLegacyListenerYAML(preview)
 	require.NoError(t, err)
 	require.Equal(t, object, previewObject)
 	require.Equal(t, compiled.Source, previewObject)
 
 	// Invalid legacy status code stays representable as a draft, then fails compile.
-	invalidLegacy, err := DecodeLegacyListenerYAML([]byte(`name: bad-code
+	invalidLegacy, err := decodeLegacyListenerYAML([]byte(`name: bad-code
 address:
   socket-address:
     address: 127.0.0.1
@@ -250,11 +274,11 @@ route_config:
 	require.ErrorAs(t, err, &issues)
 	require.NotEmpty(t, findIssueMessage(issues, "spec.routes[0].route.clusterNotFoundResponseCode", "minimum"))
 
-	_, err = DecodeLegacyListenerYAML(append(input, []byte("unexpected: value\n")...))
+	_, err = decodeLegacyListenerYAML(append(input, []byte("unexpected: value\n")...))
 	require.ErrorContains(t, err, "unexpected")
-	_, err = DecodeLegacyListenerYAML([]byte("name: one\n---\nname: two\n"))
+	_, err = decodeLegacyListenerYAML([]byte("name: one\n---\nname: two\n"))
 	require.ErrorContains(t, err, "one document")
-	_, err = DecodeLegacyListenerYAML([]byte("name: one\n---\nname: ["))
+	_, err = decodeLegacyListenerYAML([]byte("name: one\n---\nname: ["))
 	require.ErrorContains(t, err, "decode legacy Listener YAML")
 }
 

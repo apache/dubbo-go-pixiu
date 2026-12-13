@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 )
 
@@ -154,11 +155,72 @@ func validateAdminListenerAddress(raw any) []ValidationIssue {
 	if !ok {
 		return nil
 	}
-	address, ok := addressObj["address"].(string)
-	if ok && strings.TrimSpace(address) == "" {
-		return []ValidationIssue{issue("spec.address.address", "required", "address is required")}
+	var issues []ValidationIssue
+	if address, ok := addressObj["address"].(string); ok {
+		trimmed := strings.TrimSpace(address)
+		switch {
+		case trimmed == "":
+			issues = append(issues, issue("spec.address.address", "required", "address is required"))
+		case trimmed != address:
+			issues = append(issues, issue("spec.address.address", "invalid", "address must not have leading or trailing whitespace"))
+		case !isValidListenerAddress(address):
+			issues = append(issues, issue("spec.address.address", "invalid", "address must be a valid IP address or hostname"))
+		}
 	}
-	return nil
+	if name, ok := addressObj["name"].(string); ok && strings.TrimSpace(name) != name {
+		issues = append(issues, issue("spec.address.name", "invalid", "address name must not have leading or trailing whitespace"))
+	}
+	return issues
+}
+
+func isValidListenerAddress(address string) bool {
+	if net.ParseIP(address) != nil {
+		return true
+	}
+	if strings.Contains(address, ":") {
+		return false
+	}
+	return isValidListenerHostname(address)
+}
+
+func isValidListenerHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if !isValidHostnameLabel(label) {
+			return false
+		}
+	}
+	return !isAllDigits(labels[len(labels)-1])
+}
+
+func isValidHostnameLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		ch := label[i]
+		isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		isDigit := ch >= '0' && ch <= '9'
+		if !isAlpha && !isDigit && ch != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func validateAdminListenerRoutes(raw any) []ValidationIssue {
@@ -177,9 +239,16 @@ func validateAdminListenerRoutes(raw any) []ValidationIssue {
 			continue
 		}
 		cluster, ok := routeTarget["cluster"].(string)
-		if ok && strings.TrimSpace(cluster) == "" {
-			path := fmt.Sprintf("spec.routes[%d].route.cluster", index)
+		if !ok {
+			continue
+		}
+		trimmed := strings.TrimSpace(cluster)
+		path := fmt.Sprintf("spec.routes[%d].route.cluster", index)
+		switch {
+		case trimmed == "":
 			issues = append(issues, issue(path, "required", "cluster is required"))
+		case trimmed != cluster:
+			issues = append(issues, issue(path, "invalid", "cluster must not have leading or trailing whitespace"))
 		}
 	}
 	return issues
@@ -203,9 +272,15 @@ func validateAdminListenerHTTPFilter(index int, item any) []ValidationIssue {
 		return nil
 	}
 	var issues []ValidationIssue
-	if name, ok := filterItem["name"].(string); ok && strings.TrimSpace(name) == "" {
+	if name, ok := filterItem["name"].(string); ok {
+		trimmed := strings.TrimSpace(name)
 		path := fmt.Sprintf("spec.httpFilters[%d].name", index)
-		issues = append(issues, issue(path, "required", "filter name is required"))
+		switch {
+		case trimmed == "":
+			issues = append(issues, issue(path, "required", "filter name is required"))
+		case trimmed != name:
+			issues = append(issues, issue(path, "invalid", "filter name must not have leading or trailing whitespace"))
+		}
 	}
 	cfg, exists := filterItem["config"]
 	if !exists || cfg == nil {
@@ -272,10 +347,10 @@ func AdminListenerFromLegacy(listener legacyconfig.Listener) AdminObject {
 	}
 }
 
-// DecodeLegacyListenerYAML decodes a single legacy runtime Listener YAML
+// decodeLegacyListenerYAML decodes a single legacy runtime Listener YAML
 // document into AdminListener form data. Unknown fields fail instead of being
 // silently dropped.
-func DecodeLegacyListenerYAML(data []byte) (AdminObject, error) {
+func decodeLegacyListenerYAML(data []byte) (AdminObject, error) {
 	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
 	decoder.KnownFields(true)
 	var listener legacyconfig.Listener
@@ -322,11 +397,11 @@ func buildRuntimeListener(normalized AdminObject) legacyconfig.Listener {
 	address := normalized.Spec["address"].(map[string]any)
 	port, _ := numericValue(address["port"])
 	var listener legacyconfig.Listener
-	listener.Name = strings.TrimSpace(normalized.Metadata.Name)
-	listener.Address.SocketAddress.Address = strings.TrimSpace(address["address"].(string))
+	listener.Name = normalized.Metadata.Name
+	listener.Address.SocketAddress.Address = address["address"].(string)
 	listener.Address.SocketAddress.Port = int(port)
 	if name, ok := address["name"].(string); ok {
-		listener.Address.Name = strings.TrimSpace(name)
+		listener.Address.Name = name
 	}
 	listener.RouteConfig = compileListenerRoutes(normalized.Spec["routes"].([]any))
 	listener.HTTPFilters = compileListenerHTTPFilters(normalized.Spec["httpFilters"].([]any))
@@ -349,7 +424,7 @@ func compileListenerRoutes(rawRoutes []any) legacyconfig.RouteConfig {
 			} `yaml:"route" json:"route"`
 		}
 		compiled.Match.Prefix = matchMap["prefix"].(string)
-		compiled.Route.Cluster = strings.TrimSpace(routeMap["cluster"].(string))
+		compiled.Route.Cluster = routeMap["cluster"].(string)
 		if codeRaw, exists := routeMap["clusterNotFoundResponseCode"]; exists && codeRaw != nil {
 			code, _ := numericValue(codeRaw)
 			compiled.Route.ClusterNotFoundResponseCode = int(code)
@@ -370,7 +445,7 @@ func compileListenerHTTPFilters(rawFilters []any) legacyconfig.HTTPFilters {
 			Name   string `yaml:"name" json:"name"`
 			Config any    `yaml:"config" json:"config"`
 		}
-		filter.Name = strings.TrimSpace(entry["name"].(string))
+		filter.Name = entry["name"].(string)
 		if cfg, exists := entry["config"]; exists && cfg != nil {
 			filter.Config = copyutil.CloneJSONLike(cfg)
 		}
