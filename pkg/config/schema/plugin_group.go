@@ -18,15 +18,10 @@
 package schema
 
 import (
-	"errors"
-	"fmt"
-	"io"
 	"strings"
 )
 
 import (
-	"google.golang.org/protobuf/types/known/structpb"
-
 	"gopkg.in/yaml.v3"
 )
 
@@ -49,78 +44,6 @@ type PluginGroup struct {
 	HTTPFilters []PluginGroupFilter `yaml:"http_filters" json:"http_filters"`
 }
 
-// BuiltinHTTPFilterOption describes one built-in HTTP filter offered as an
-// Admin UI suggestion, including any optional Go build tag required by the
-// target Pixiu gateway binary to register the filter.
-type BuiltinHTTPFilterOption struct {
-	Name             string `yaml:"name" json:"name"`
-	RequiresBuildTag string `yaml:"requiresBuildTag,omitempty" json:"requiresBuildTag,omitempty"`
-}
-
-// builtinHTTPFilterCatalog mirrors the HTTP filters registered by
-// pkg/pluginregistry/ (guarded by pkg/pluginregistry/builtin_catalog_test.go)
-// so Admin UI suggestions only advertise filters actually linked into cmd/pixiu.
-// Keeping this list explicit avoids linking the full data-plane filter runtime
-// (and build-tagged wasm packages) into cmd/admin and pkg/config/schema.
-var builtinHTTPFilterCatalog = []BuiltinHTTPFilterOption{
-	{Name: constant.HTTPProxyFilter},
-	{Name: constant.HTTPDubboProxyFilter},
-	{Name: constant.HTTPDirectDubboProxyFilter},
-	{Name: constant.HTTPApiConfigFilter},
-	{Name: constant.HTTPGrpcProxyFilter},
-	{Name: constant.HTTPOpenAPIFilter},
-	{Name: constant.HTTPCorsFilter},
-	{Name: constant.HTTPRateLimitFilter},
-	{Name: constant.HTTPAuthOPAFilter},
-	{Name: constant.HTTPAuthJwtFilter},
-	{Name: constant.HTTPAuthSamlFilter},
-	{Name: constant.HTTPMCPAuthFilter},
-	{Name: constant.HTTPAuthorityFilter},
-	{Name: constant.HTTPCsrfFilter},
-	{Name: constant.HTTPHeaderFilter},
-	{Name: constant.HTTPHostFilter},
-	{Name: constant.HTTPProxyRewriteFilter},
-	{Name: constant.HTTPLoadBalanceFilter},
-	{Name: constant.HTTPTrafficFilter},
-	{Name: constant.HTTPFailInjectFilter},
-	{Name: constant.HTTPAccessLogFilter},
-	{Name: constant.HTTPMetricFilter},
-	{Name: constant.HTTPPrometheusMetricFilter},
-	{Name: constant.TracingFilter},
-	// Registered via pkg/pluginregistry/proxywasm_register.go (//go:build wasm).
-	{Name: constant.HTTPWasmFilter, RequiresBuildTag: "wasm"},
-	{Name: constant.LLMProxyFilter},
-	{Name: constant.LLMTokenizerFilter},
-	{Name: constant.AIKVCacheFilter},
-	{Name: constant.MCPServerFilter},
-}
-
-// BuiltinHTTPFilterCatalog returns a defensive copy of Pixiu's built-in HTTP
-// filter catalog including optional gateway build tag requirements.
-func BuiltinHTTPFilterCatalog() []BuiltinHTTPFilterOption {
-	result := make([]BuiltinHTTPFilterOption, len(builtinHTTPFilterCatalog))
-	copy(result, builtinHTTPFilterCatalog)
-	return result
-}
-
-func builtinHTTPFilterSuggestions() []any {
-	suggestions := make([]any, len(builtinHTTPFilterCatalog))
-	for i, entry := range builtinHTTPFilterCatalog {
-		suggestions[i] = entry.Name
-	}
-	return suggestions
-}
-
-func builtinHTTPFilterBuildTags() map[string]any {
-	tags := make(map[string]any)
-	for _, entry := range builtinHTTPFilterCatalog {
-		if entry.RequiresBuildTag != "" {
-			tags[entry.Name] = entry.RequiresBuildTag
-		}
-	}
-	return tags
-}
-
 func adminPluginGroupSchema() ObjectSchema {
 	return ObjectSchema{
 		Kind:        KindAdminPluginGroup,
@@ -135,31 +58,8 @@ func adminPluginGroupSchema() ObjectSchema {
 				Type:        FieldTypeArray,
 				Default:     []any{},
 				Description: "Ordered HTTP filters that Listeners can pick individually or as a whole group",
-				Items: &FieldSchema{
-					Type: FieldTypeObject,
-					Properties: map[string]*FieldSchema{
-						"name": {
-							Type:        FieldTypeString,
-							Required:    true,
-							Description: "HTTP filter plugin name (built-in or custom; filters listed in ui.options.requiresBuildTags require matching gateway build tags)",
-							UI: UIHints{
-								Component:   "text",
-								Order:       10,
-								Placeholder: constant.HTTPCorsFilter,
-								Options: map[string]any{
-									"suggestions":       builtinHTTPFilterSuggestions(),
-									"requiresBuildTags": builtinHTTPFilterBuildTags(),
-								},
-							},
-						},
-						"config": {
-							Type:         FieldTypeObject,
-							AllowUnknown: true,
-							UI:           UIHints{Component: "yaml", Order: 20, Advanced: true},
-						},
-					},
-				},
-				UI: UIHints{Group: "httpFilters", Order: 20},
+				Items:       adminHTTPFilterItemSchema(constant.HTTPCorsFilter),
+				UI:          UIHints{Group: "httpFilters", Order: 20},
 			},
 		},
 	}
@@ -167,68 +67,8 @@ func adminPluginGroupSchema() ObjectSchema {
 
 func validateAdminPluginGroup(object AdminObject) []ValidationIssue {
 	var issues []ValidationIssue
-	issues = append(issues, validateAdminPluginGroupName(object.Metadata.Name)...)
-	issues = append(issues, validateAdminPluginGroupFilters(object.Spec["httpFilters"])...)
-	return issues
-}
-
-func validateAdminPluginGroupName(name string) []ValidationIssue {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
-		return nil // validateEnvelope already reports missing metadata.name.
-	}
-	if strings.Contains(name, "/") {
-		return []ValidationIssue{issue("metadata.name", "invalid", "plugin group name must not contain '/'")}
-	}
-	if trimmed != name {
-		return []ValidationIssue{issue("metadata.name", "invalid", "plugin group name must not have leading or trailing whitespace")}
-	}
-	return nil
-}
-
-func validateAdminPluginGroupFilters(raw any) []ValidationIssue {
-	filters, ok := raw.([]any)
-	if !ok {
-		return nil
-	}
-	if len(filters) == 0 {
-		return []ValidationIssue{issue("spec.httpFilters", "min_items", "at least one http filter is required")}
-	}
-	var issues []ValidationIssue
-	for index, item := range filters {
-		issues = append(issues, validateAdminPluginGroupFilter(index, item)...)
-	}
-	return issues
-}
-
-func validateAdminPluginGroupFilter(index int, item any) []ValidationIssue {
-	filterItem, ok := item.(map[string]any)
-	if !ok {
-		return nil
-	}
-	var issues []ValidationIssue
-	if name, ok := filterItem["name"].(string); ok {
-		trimmed := strings.TrimSpace(name)
-		path := fmt.Sprintf("spec.httpFilters[%d].name", index)
-		switch {
-		case trimmed == "":
-			issues = append(issues, issue(path, "required", "filter name is required"))
-		case trimmed != name:
-			issues = append(issues, issue(path, "invalid", "filter name must not have leading or trailing whitespace"))
-		}
-	}
-	cfg, exists := filterItem["config"]
-	if !exists || cfg == nil {
-		return issues
-	}
-	cfgMap, ok := cfg.(map[string]any)
-	if !ok {
-		return issues // schema type validation already reports non-object configs.
-	}
-	if _, err := structpb.NewStruct(cfgMap); err != nil {
-		path := fmt.Sprintf("spec.httpFilters[%d].config", index)
-		issues = append(issues, issue(path, "invalid", fmt.Sprintf("filter config is not xDS struct compatible: %v", err)))
-	}
+	issues = append(issues, validateAdminObjectName(object.Metadata.Name, "plugin group")...)
+	issues = append(issues, validateAdminHTTPFilters(object.Spec["httpFilters"], true)...)
 	return issues
 }
 
@@ -238,13 +78,7 @@ func validateAdminPluginGroupFilter(index int, item any) []ValidationIssue {
 func AdminPluginGroupFromPersisted(group PluginGroup) AdminObject {
 	httpFilters := make([]any, 0, len(group.HTTPFilters))
 	for _, filter := range group.HTTPFilters {
-		filterMap := map[string]any{
-			"name": filter.Name,
-		}
-		if filter.Config != nil {
-			filterMap["config"] = copyutil.CloneJSONLike(filter.Config)
-		}
-		httpFilters = append(httpFilters, filterMap)
+		httpFilters = append(httpFilters, httpFilterToSpecMap(filter.Name, filter.Config))
 	}
 	spec := map[string]any{
 		"httpFilters": httpFilters,
@@ -262,18 +96,9 @@ func AdminPluginGroupFromPersisted(group PluginGroup) AdminObject {
 // DecodePluginGroupYAML decodes a single persisted PluginGroup YAML document
 // into AdminPluginGroup form data. Unknown fields fail instead of being dropped.
 func DecodePluginGroupYAML(data []byte) (AdminObject, error) {
-	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
-	decoder.KnownFields(true)
-	var group PluginGroup
-	if err := decoder.Decode(&group); err != nil {
-		return AdminObject{}, fmt.Errorf("decode PluginGroup YAML: %w", err)
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			return AdminObject{}, errors.New("PluginGroup YAML must contain one document")
-		}
-		return AdminObject{}, fmt.Errorf("decode PluginGroup YAML: %w", err)
+	group, err := decodeSingleDocumentYAML[PluginGroup](data, "PluginGroup YAML")
+	if err != nil {
+		return AdminObject{}, err
 	}
 	return AdminPluginGroupFromPersisted(group), nil
 }
@@ -286,15 +111,9 @@ type CompiledPluginGroup struct {
 }
 
 func CompileAdminPluginGroup(registry *Registry, object AdminObject) (CompiledPluginGroup, error) {
-	if registry == nil {
-		return CompiledPluginGroup{}, errors.New("admin object schema registry is nil")
-	}
-	normalized, err := registry.Normalize(object)
+	normalized, err := normalizeAdminObject(registry, object, KindAdminPluginGroup)
 	if err != nil {
 		return CompiledPluginGroup{}, err
-	}
-	if normalized.Kind != KindAdminPluginGroup {
-		return CompiledPluginGroup{}, fmt.Errorf("cannot compile kind %q", normalized.Kind)
 	}
 
 	group := buildPersistedPluginGroup(normalized)
