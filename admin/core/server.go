@@ -116,13 +116,13 @@ func runCoordinated(ctx context.Context, workers ...func(context.Context) error)
 		go func(w func(context.Context) error) {
 			defer wg.Done()
 			if err := w(ctx); err != nil {
-				// Cancel peers so they initiate shutdown, then keep only the
-				// first error.
-				cancel()
+				// Record the first error before canceling peers so secondary
+				// shutdown errors triggered by cancellation cannot win the race.
 				select {
 				case errCh <- err:
 				default:
 				}
+				cancel()
 			}
 		}(w)
 	}
