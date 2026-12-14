@@ -30,6 +30,7 @@ import (
 )
 
 import (
+	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
 	legacyconfig "github.com/apache/dubbo-go-pixiu/pkg/config"
 )
 
@@ -75,6 +76,10 @@ func TestAdminListenerSchemaAndCompile(t *testing.T) {
 	require.Equal(t, float64(1), *definition.Fields["address"].Properties["port"].Minimum)
 	require.Equal(t, float64(65535), *definition.Fields["address"].Properties["port"].Maximum)
 	require.Nil(t, definition.Fields["routes"].Items.Properties["match"].Properties["prefix"].Default)
+	filterNameField := definition.Fields["httpFilters"].Items.Properties["name"]
+	require.Equal(t, constant.HTTPProxyFilter, filterNameField.UI.Placeholder)
+	require.Contains(t, filterNameField.UI.Options["suggestions"], constant.HTTPProxyFilter)
+	require.Equal(t, map[string]any{constant.HTTPWasmFilter: "wasm"}, filterNameField.UI.Options["requiresBuildTags"])
 	*definition.Fields["address"].Properties["port"].Maximum = 10
 	unchanged, ok := registry.Lookup(KindAdminListener)
 	require.True(t, ok)
