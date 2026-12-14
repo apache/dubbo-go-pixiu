@@ -116,10 +116,13 @@ type (
 		// granular streaming timeout is configured. Setting ResponseHeaderTimeout or
 		// StreamIdleTimeout disables this deadline so long-lived streams can complete.
 		Timeout time.Duration `yaml:"timeout" json:"timeout,omitempty"`
-		// ResponseHeaderTimeout bounds waiting for upstream response headers.
+		// ResponseHeaderTimeout bounds waiting for upstream response headers. When
+		// set alone, it disables Timeout without bounding response-body reads;
+		// set StreamIdleTimeout to bound blocked body reads as well.
 		ResponseHeaderTimeout time.Duration `yaml:"responseHeaderTimeout" json:"responseHeaderTimeout,omitempty"`
 		// StreamIdleTimeout bounds a blocked read from an upstream response body.
-		// When set without ResponseHeaderTimeout, it is also used as the header-wait bound.
+		// Without ResponseHeaderTimeout, the header wait uses a positive Timeout,
+		// falling back to StreamIdleTimeout only when Timeout is unset.
 		StreamIdleTimeout   time.Duration `yaml:"streamIdleTimeout" json:"streamIdleTimeout,omitempty"`
 		MaxIdleConns        int           `yaml:"maxIdleConns" json:"maxIdleConns,omitempty"`
 		MaxIdleConnsPerHost int           `yaml:"maxIdleConnsPerHost" json:"maxIdleConnsPerHost,omitempty"`
@@ -227,7 +230,10 @@ func (factory *FilterFactory) Apply() error {
 
 	responseHeaderTimeout := cfg.ResponseHeaderTimeout
 	if responseHeaderTimeout == 0 && cfg.StreamIdleTimeout > 0 {
-		responseHeaderTimeout = cfg.StreamIdleTimeout
+		responseHeaderTimeout = cfg.Timeout
+		if responseHeaderTimeout == 0 {
+			responseHeaderTimeout = cfg.StreamIdleTimeout
+		}
 	}
 
 	clientTimeout := cfg.Timeout
@@ -243,6 +249,7 @@ func (factory *FilterFactory) Apply() error {
 		Timeout: clientTimeout,
 		Transport: &http.Transport{
 			DialContext:           dialer.DialContext,
+			ForceAttemptHTTP2:     true,
 			TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
 			IdleConnTimeout:       defaultIdleConnTimeout,
 			ExpectContinueTimeout: defaultExpectContinueTimeout,

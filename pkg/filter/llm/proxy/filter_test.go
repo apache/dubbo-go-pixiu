@@ -20,6 +20,8 @@ package proxy
 import (
 	"compress/gzip"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -1027,6 +1029,7 @@ func TestFilterFactoryApplyStreamingTimeouts(t *testing.T) {
 				Scheme:                "http",
 				Timeout:               5 * time.Second,
 				ResponseHeaderTimeout: 100 * time.Millisecond,
+				StreamIdleTimeout:     200 * time.Millisecond,
 			},
 		}
 		assert.NoError(t, factory.Apply())
@@ -1039,7 +1042,7 @@ func TestFilterFactoryApplyStreamingTimeouts(t *testing.T) {
 		}
 	})
 
-	t.Run("streamIdleTimeout disables the total timeout and supplies a header fallback", func(t *testing.T) {
+	t.Run("streamIdleTimeout uses the legacy timeout while waiting for headers", func(t *testing.T) {
 		factory := &FilterFactory{
 			cfg: &Config{
 				Scheme:            "http",
@@ -1051,7 +1054,7 @@ func TestFilterFactoryApplyStreamingTimeouts(t *testing.T) {
 		assert.Zero(t, factory.client.Timeout, "streaming phase timeouts allow long-lived streams")
 		tr, ok := factory.client.Transport.(*http.Transport)
 		if assert.True(t, ok) {
-			assert.Equal(t, 200*time.Millisecond, tr.ResponseHeaderTimeout)
+			assert.Equal(t, 5*time.Second, tr.ResponseHeaderTimeout)
 			assert.NotNil(t, tr.DialContext)
 			assert.Positive(t, tr.TLSHandshakeTimeout)
 		}
@@ -1082,6 +1085,110 @@ func TestFilterFactoryApplyStreamingTimeouts(t *testing.T) {
 			assert.Error(t, factory.Apply())
 		}
 	})
+}
+
+func TestFilterFactoryNegotiatesHTTP2(t *testing.T) {
+	for _, cfg := range []*Config{
+		{Scheme: "https", Timeout: 5 * time.Second},
+		{Scheme: "https", ResponseHeaderTimeout: time.Second},
+		{Scheme: "https", StreamIdleTimeout: time.Second},
+	} {
+		t.Run(fmt.Sprintf("timeout=%s/header=%s/idle=%s", cfg.Timeout, cfg.ResponseHeaderTimeout, cfg.StreamIdleTimeout), func(t *testing.T) {
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, r.Proto)
+			}))
+			srv.EnableHTTP2 = true
+			srv.StartTLS()
+			defer srv.Close()
+
+			factory := &FilterFactory{cfg: cfg}
+			if !assert.NoError(t, factory.Apply()) {
+				return
+			}
+			tr := factory.client.Transport.(*http.Transport)
+			defer tr.CloseIdleConnections()
+			assert.Nil(t, tr.Proxy, "keep environment proxy settings out of the upstream transport")
+			roots := x509.NewCertPool()
+			roots.AddCert(srv.Certificate())
+			tr.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+
+			resp, err := factory.client.Get(srv.URL)
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer resp.Body.Close()
+			assert.Equal(t, 2, resp.ProtoMajor, "HTTPS upstreams must retain HTTP/2 support")
+			body, err := io.ReadAll(resp.Body)
+			assert.NoError(t, err)
+			assert.Equal(t, "HTTP/2.0", string(body), "the upstream must receive the request over HTTP/2")
+		})
+	}
+}
+
+func TestFilterDecodeAllowsUnaryHeaderWaitBeyondStreamIdleTimeout(t *testing.T) {
+	const responseBody = `{"choices":[{"text":"complete"}]}`
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"stream":false}`, string(body))
+		// Unary generation takes longer than the body-read idle timeout before
+		// it can send headers. The configured legacy timeout allows this wait.
+		timer := time.NewTimer(100 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, responseBody)
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if !assert.NoError(t, err) {
+		return
+	}
+	port, err := strconv.Atoi(u.Port())
+	if !assert.NoError(t, err) {
+		return
+	}
+	ep := testLLMEndpoint("ep-unary", port)
+	ep.LLMMeta.Fallback = false
+	clusterManager := server.CreateDefaultClusterManager(&model.Bootstrap{
+		StaticResources: model.StaticResources{Clusters: []*model.ClusterConfig{{
+			Name: t.Name(), LbStr: model.LoadBalancerRoundRobin, Endpoints: []*model.Endpoint{ep},
+		}}},
+	})
+	factory := &FilterFactory{cfg: &Config{
+		Scheme: "http", Timeout: 2 * time.Second, StreamIdleTimeout: 20 * time.Millisecond,
+	}}
+	if !assert.NoError(t, factory.Apply()) {
+		return
+	}
+	defer factory.client.CloseIdleConnections()
+	f := &Filter{
+		client: factory.client, scheme: factory.cfg.Scheme, streamIdleTimeout: factory.cfg.StreamIdleTimeout,
+		strategy: &Strategy{}, clusterManager: clusterManager, cooldowns: newCooldownStore(),
+	}
+	hc := &contexthttp.HttpContext{
+		Request: httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":false}`)),
+		Writer:  httptest.NewRecorder(),
+		Route:   &model.RouteAction{Cluster: t.Name()},
+	}
+	f.Decode(hc)
+
+	assert.False(t, hc.LocalReply(), "allow the unary response to finish within the legacy header-wait bound")
+	resp, ok := hc.SourceResp.(*http.Response)
+	if !assert.True(t, ok, "forward the unary response") {
+		return
+	}
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	assert.NoError(t, err)
+	assert.Equal(t, responseBody, string(body))
+	assert.Equal(t, int32(1), calls.Load(), "do not retry a unary response that is still being generated")
 }
 
 func TestStreamingTimeoutsEndToEnd(t *testing.T) {
@@ -1395,16 +1502,37 @@ func TestIdleTimeoutReadCloserCancelsBeforeClosingActiveRead(t *testing.T) {
 		readStarted: make(chan struct{}),
 	}
 	wrapped := newIdleTimeoutReadCloser(body, time.Second, cancel)
+	t.Cleanup(func() {
+		// Release both goroutines even when Close fails to cancel the request.
+		cancel()
+		_ = wrapped.Close()
+	})
 
 	readErrCh := make(chan error, 1)
 	go func() {
 		_, err := wrapped.Read(make([]byte, 1))
 		readErrCh <- err
 	}()
-	<-body.readStarted
+	select {
+	case <-body.readStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("underlying Read did not start")
+	}
 
-	assert.NoError(t, wrapped.Close())
-	assert.ErrorIs(t, <-readErrCh, net.ErrClosed)
+	closeErrCh := make(chan error, 1)
+	go func() { closeErrCh <- wrapped.Close() }()
+	select {
+	case err := <-closeErrCh:
+		assert.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not cancel the active Read")
+	}
+	select {
+	case err := <-readErrCh:
+		assert.ErrorIs(t, err, net.ErrClosed)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Read did not return after Close")
+	}
 	assert.False(t, body.closeWhileReading.Load(), "underlying Close must wait until Read exits")
 	assert.Equal(t, int32(1), body.closes.Load())
 }

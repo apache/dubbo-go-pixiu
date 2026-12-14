@@ -21,6 +21,13 @@
 
 ### 兼容性说明
 
+* LLM Proxy 配置 `responseHeaderTimeout` 或 `streamIdleTimeout` 后，会关闭旧
+  `timeout` 的总请求期限。仅配置 `responseHeaderTimeout` 时，Filter 不再限制响应体
+  读取时间；可配置 `streamIdleTimeout` 限制阻塞读取。未显式配置响应头超时时，
+  `streamIdleTimeout` 优先使用正值 `timeout` 作为响应头等待期限；`timeout` 未设置
+  时才回退到自身的值。
+* 对所有 HTTP Filter，缓冲上游非流式响应体时发生的读取超时现在返回 HTTP `504`，
+  此前为 `500`。失败的响应体会被关闭，其上游状态码和响应头不会透传。
 * 启用优雅关闭时，只要任一 Listener 关闭报错或整体关闭超时，网关现在都会以
   `1` 退出，收到 SIGTERM 后也适用。成功关闭仍以 `0` 退出；此前关闭报错和超时
   也以 `0` 退出。升级前请根据[关闭部署说明](docs/user/start.md#graceful-shutdown-and-exit-status)
