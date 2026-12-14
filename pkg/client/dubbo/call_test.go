@@ -20,6 +20,8 @@ package dubbo
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"testing"
 	"time"
 )
@@ -27,10 +29,13 @@ import (
 import (
 	dclient "dubbo.apache.org/dubbo-go/v3/client"
 	dubboConstant "dubbo.apache.org/dubbo-go/v3/common/constant"
+	"dubbo.apache.org/dubbo-go/v3/common/rpcerror"
 	"dubbo.apache.org/dubbo-go/v3/filter/generic"
 	"dubbo.apache.org/dubbo-go/v3/global"
 
 	hessian "github.com/apache/dubbo-go-hessian2"
+
+	perrors "github.com/pkg/errors"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -386,4 +391,34 @@ func TestCallAppliesTimeout(t *testing.T) {
 	res, err := dc.Call(context.Background(), req)
 	require.NoError(t, err)
 	assert.Equal(t, "ok", res)
+}
+
+func TestCallNormalizesTypedTimeoutError(t *testing.T) {
+	dc := NewDubboClient()
+	restorePropagator(t, fixedPropagator{})
+
+	req := &DubboOutboundRequest{
+		Service:       "com.example.UserService",
+		Method:        "GetUser",
+		Address:       "127.0.0.1:20880",
+		Protocol:      "dubbo",
+		Serialization: "hessian2",
+		Arguments:     []any{"user-1"},
+		ParamTypes:    []string{"java.lang.String"},
+	}
+
+	rootErr := rpcerror.NewKindError(rpcerror.KindTimeout, "getty read timeout")
+	cacheServiceForOutbound(t, dc, req, &generic.GenericService{
+		Invoke: func(context.Context, string, []string, []hessian.Object) (any, error) {
+			return nil, perrors.WithStack(rootErr)
+		},
+	})
+
+	_, err := dc.Call(context.Background(), req)
+	require.Error(t, err)
+
+	var netErr net.Error
+	require.True(t, errors.As(err, &netErr))
+	assert.True(t, netErr.Timeout())
+	assert.ErrorIs(t, err, rootErr)
 }
