@@ -116,21 +116,21 @@ func TestRunCoordinated_NoErrorReturnsNil(t *testing.T) {
 	}
 }
 
-// TestRunCoordinated_OnlyFirstErrorPropagated verifies that when both workers
-// fail, only the first reported error is returned.
+// TestRunCoordinated_OnlyFirstErrorPropagated verifies that when a peer also
+// fails while shutting down after cancellation, only the first reported error
+// is returned.
 func TestRunCoordinated_OnlyFirstErrorPropagated(t *testing.T) {
 	errFirst := errors.New("first")
 	errSecond := errors.New("second")
-	firstReported := make(chan struct{})
 
 	workers := []func(context.Context) error{
 		func(context.Context) error {
-			close(firstReported)
 			return errFirst
 		},
 		func(ctx context.Context) error {
-			// Wait until the first error has been reported, then also fail.
-			<-firstReported
+			// Wait until the first error triggers cancellation, then also fail
+			// during shutdown to verify the secondary error does not override it.
+			<-ctx.Done()
 			return errSecond
 		},
 	}
