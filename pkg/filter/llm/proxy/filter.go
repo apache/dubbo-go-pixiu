@@ -94,19 +94,21 @@ type (
 
 	// FilterFactory creates filter instances.
 	FilterFactory struct {
-		cfg       *Config
-		client    http.Client
-		cooldowns *cooldownStore
+		cfg                  *Config
+		client               http.Client
+		requestHeaderTimeout time.Duration
+		cooldowns            *cooldownStore
 	}
 
 	// Filter is the processing entity for each request.
 	Filter struct {
-		client            http.Client
-		scheme            string
-		streamIdleTimeout time.Duration
-		strategy          *Strategy
-		clusterManager    *server.ClusterManager
-		cooldowns         *cooldownStore
+		client               http.Client
+		requestHeaderTimeout time.Duration
+		scheme               string
+		streamIdleTimeout    time.Duration
+		strategy             *Strategy
+		clusterManager       *server.ClusterManager
+		cooldowns            *cooldownStore
 	}
 
 	// Config describes the top-level configuration for the filter.
@@ -116,12 +118,13 @@ type (
 		// granular streaming timeout is configured. Setting ResponseHeaderTimeout or
 		// StreamIdleTimeout disables this deadline so long-lived streams can complete.
 		Timeout time.Duration `yaml:"timeout" json:"timeout,omitempty"`
-		// ResponseHeaderTimeout bounds waiting for upstream response headers. When
-		// set alone, it disables Timeout without bounding response-body reads;
-		// set StreamIdleTimeout to bound blocked body reads as well.
+		// ResponseHeaderTimeout bounds each attempt through connection acquisition,
+		// request upload, and response headers. When set alone, it disables Timeout
+		// without bounding response-body reads; set StreamIdleTimeout to bound
+		// blocked body reads as well.
 		ResponseHeaderTimeout time.Duration `yaml:"responseHeaderTimeout" json:"responseHeaderTimeout,omitempty"`
 		// StreamIdleTimeout bounds a blocked read from an upstream response body.
-		// Without ResponseHeaderTimeout, the header wait uses a positive Timeout,
+		// Without ResponseHeaderTimeout, the pre-header deadline uses a positive Timeout,
 		// falling back to StreamIdleTimeout only when Timeout is unset.
 		StreamIdleTimeout   time.Duration `yaml:"streamIdleTimeout" json:"streamIdleTimeout,omitempty"`
 		MaxIdleConns        int           `yaml:"maxIdleConns" json:"maxIdleConns,omitempty"`
@@ -237,8 +240,10 @@ func (factory *FilterFactory) Apply() error {
 	}
 
 	clientTimeout := cfg.Timeout
+	factory.requestHeaderTimeout = 0
 	if cfg.ResponseHeaderTimeout > 0 || cfg.StreamIdleTimeout > 0 {
 		clientTimeout = 0
+		factory.requestHeaderTimeout = responseHeaderTimeout
 	}
 
 	dialer := &net.Dialer{
@@ -265,12 +270,13 @@ func (factory *FilterFactory) Apply() error {
 // PrepareFilterChain creates a new Filter instance for a request chain.
 func (factory *FilterFactory) PrepareFilterChain(_ *contexthttp.HttpContext, chain filter.FilterChain) error {
 	f := &Filter{
-		client:            factory.client,
-		scheme:            factory.cfg.Scheme,
-		streamIdleTimeout: factory.cfg.StreamIdleTimeout,
-		strategy:          &Strategy{},
-		clusterManager:    server.GetClusterManager(),
-		cooldowns:         factory.cooldowns,
+		client:               factory.client,
+		requestHeaderTimeout: factory.requestHeaderTimeout,
+		scheme:               factory.cfg.Scheme,
+		streamIdleTimeout:    factory.cfg.StreamIdleTimeout,
+		strategy:             &Strategy{},
+		clusterManager:       server.GetClusterManager(),
+		cooldowns:            factory.cooldowns,
 	}
 	chain.AppendDecodeFilters(f)
 	return nil
@@ -398,6 +404,53 @@ func (f *Filter) assembleRequest(endpoint *model.Endpoint, r *http.Request) (*ht
 	return req, nil
 }
 
+// doRequest bounds the attempt until response headers arrive, then transfers
+// cancellation ownership to the body so long-lived streams can continue.
+func (f *Filter) doRequest(req *http.Request) (*http.Response, error) {
+	if f.requestHeaderTimeout == 0 && f.streamIdleTimeout == 0 {
+		return f.client.Do(req)
+	}
+
+	ctx, cancel := context.WithCancelCause(req.Context())
+	bodyOwnsCancel := false
+	defer func() {
+		if !bodyOwnsCancel {
+			cancel(nil)
+		}
+	}()
+	req = req.WithContext(ctx)
+
+	var timer *time.Timer
+	expired := make(chan struct{})
+	if f.requestHeaderTimeout > 0 {
+		timer = time.AfterFunc(f.requestHeaderTimeout, func() {
+			cancel(context.DeadlineExceeded)
+			close(expired)
+		})
+	}
+	resp, err := f.client.Do(req)
+	if timer != nil && !timer.Stop() {
+		// Stop does not wait for an already-running callback. Join it before
+		// handing off the body, so it cannot cancel a successful stream later.
+		<-expired
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		if err == nil && resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, &url.Error{Op: req.Method, URL: req.URL.String(), Err: cause}
+	}
+	if err != nil {
+		return resp, err
+	}
+
+	if resp.Body != nil {
+		resp.Body = newIdleTimeoutReadCloser(resp.Body, f.streamIdleTimeout, func() { cancel(nil) })
+		bodyOwnsCancel = true
+	}
+	return resp, nil
+}
+
 // Strategy is a stateless executor that orchestrates the request lifecycle.
 type Strategy struct{}
 
@@ -450,7 +503,7 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 
 		// 5. The retry loop for the current endpoint.
 		canceled := false
-		for executor.hc.Request.Context().Err() == nil && retryPolicy.Attempt() {
+		for retry.Attempt(executor.hc.Request.Context(), retryPolicy) {
 			if executor.hc.Request.Context().Err() != nil {
 				canceled = true
 				break
@@ -464,18 +517,12 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 				break
 			}
 
-			var cancelAttempt context.CancelFunc
-			if executor.filter.streamIdleTimeout > 0 {
-				var attemptCtx context.Context
-				attemptCtx, cancelAttempt = context.WithCancel(req.Context())
-				req = req.WithContext(attemptCtx)
-			}
 			// Keep the last failure response available until another attempt is
 			// ready. A skipped fallback must not discard the final upstream body.
 			if resp != nil && resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			resp, err = executor.filter.client.Do(req)
+			resp, err = executor.filter.doRequest(req)
 
 			attempt := UpstreamAttempt{
 				EndpointID:      endpoint.ID,
@@ -484,9 +531,6 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 			}
 
 			if err != nil {
-				if cancelAttempt != nil {
-					cancelAttempt()
-				}
 				// Client.Do already closes a non-nil body returned with an error.
 				resp = nil
 				logger.Warnf("[dubbo-go-pixiu] request to endpoint [%s: %v] failed: %v", endpoint.ID, endpoint.Address.GetAddress(), err)
@@ -498,13 +542,6 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 					canceled = true
 				}
 				break
-			}
-
-			if executor.filter.streamIdleTimeout > 0 && resp.Body != nil {
-				// The response body owns the attempt's cancellation function.
-				resp.Body = newIdleTimeoutReadCloser(resp.Body, executor.filter.streamIdleTimeout, cancelAttempt)
-			} else if cancelAttempt != nil {
-				cancelAttempt()
 			}
 
 			attempt.StatusCode = resp.StatusCode
@@ -827,11 +864,13 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 
-	r.readDeadline = time.Now().Add(r.timeout)
-	if r.timer == nil {
-		r.timer = time.AfterFunc(r.timeout, r.expire)
-	} else {
-		r.timer.Reset(r.timeout)
+	if r.timeout > 0 {
+		r.readDeadline = time.Now().Add(r.timeout)
+		if r.timer == nil {
+			r.timer = time.AfterFunc(r.timeout, r.expire)
+		} else {
+			r.timer.Reset(r.timeout)
+		}
 	}
 	r.mu.Unlock()
 
@@ -839,7 +878,9 @@ func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 
 	r.mu.Lock()
 	r.readDeadline = time.Time{}
-	r.timer.Stop()
+	if r.timer != nil {
+		r.timer.Stop()
+	}
 	if err == io.EOF {
 		// EOF is definitive completion, even if the idle timer expired while
 		// this read was finishing. Preserve it on subsequent reads as well.

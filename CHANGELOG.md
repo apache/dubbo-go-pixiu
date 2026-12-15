@@ -29,7 +29,9 @@
   leaves response-body reads without a filter timeout; configure
   `streamIdleTimeout` to bound blocked reads. Without an explicit header timeout,
   `streamIdleTimeout` uses a positive `timeout` for the header wait, falling back
-  to its own value only when `timeout` is unset.
+  to its own value only when `timeout` is unset. This effective header timeout
+  covers connection acquisition and request upload as well as waiting for
+  response headers; it is disarmed after headers arrive.
 * Across HTTP filters, timeouts while buffering upstream non-streaming response
   bodies now return HTTP `504` instead of `500`. The failed body is closed and
   its upstream status and headers are not forwarded.

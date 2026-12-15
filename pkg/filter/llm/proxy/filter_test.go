@@ -1218,14 +1218,8 @@ func TestStreamingTimeoutsEndToEnd(t *testing.T) {
 		if !assert.NoError(t, factory.Apply()) {
 			return nil, errors.New("apply failed")
 		}
-		f := &Filter{
-			client:            factory.client,
-			scheme:            factory.cfg.Scheme,
-			streamIdleTimeout: factory.cfg.StreamIdleTimeout,
-			strategy:          &Strategy{},
-			clusterManager:    clusterManager,
-			cooldowns:         factory.cooldowns,
-		}
+		f := prepareTestFilter(t, factory)
+		f.clusterManager = clusterManager
 		req, err := http.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", http.NoBody)
 		if !assert.NoError(t, err) {
 			return nil, err
