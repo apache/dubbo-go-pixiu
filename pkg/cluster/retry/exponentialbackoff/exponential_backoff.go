@@ -18,6 +18,7 @@
 package exponentialbackoff
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
@@ -60,7 +61,12 @@ type ExponentialBackoffConfig struct {
 }
 
 func (e *ExponentialBackoffRetry) Attempt() bool {
-	if e.retryTimes >= e.MaxAttempts {
+	return e.AttemptContext(context.Background())
+}
+
+// AttemptContext waits for backoff or cancellation without retaining a worker.
+func (e *ExponentialBackoffRetry) AttemptContext(ctx context.Context) bool {
+	if ctx.Err() != nil || e.retryTimes >= e.MaxAttempts {
 		return false
 	}
 
@@ -70,9 +76,18 @@ func (e *ExponentialBackoffRetry) Attempt() bool {
 		cappedBackoff := time.Duration(math.Min(backoff, float64(e.MaxInterval)))
 		// Add jitter to prevent thundering herd
 		jitter := time.Duration(rand.Intn(100)) * time.Millisecond // NOSONAR
-		time.Sleep(cappedBackoff + jitter)
+		timer := time.NewTimer(cappedBackoff + jitter)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return false
+		}
 	}
 
+	if ctx.Err() != nil {
+		return false
+	}
 	e.retryTimes++
 	return true
 }

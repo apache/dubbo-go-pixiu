@@ -18,6 +18,7 @@
 package retry
 
 import (
+	"context"
 	"fmt"
 )
 
@@ -39,6 +40,19 @@ type (
 	// RetryPolicyFactory creates an instance of a RetryPolicy from a config map.
 	RetryPolicyFactory func(config map[string]any) (RetryPolicy, error)
 )
+
+// Attempt checks cancellation before retrying. Policies that wait should
+// implement AttemptContext(context.Context) bool to make that wait interruptible.
+// Existing policies implementing only RetryPolicy remain supported.
+func Attempt(ctx context.Context, policy RetryPolicy) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if contextual, ok := policy.(interface{ AttemptContext(context.Context) bool }); ok {
+		return contextual.AttemptContext(ctx)
+	}
+	return policy.Attempt()
+}
 
 // retryPolicyRegistry holds all available retry policy implementations.
 var retryPolicyRegistry = make(map[model.RetryType]RetryPolicyFactory)

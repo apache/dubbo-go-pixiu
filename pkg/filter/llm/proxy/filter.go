@@ -20,10 +20,12 @@ package proxy
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -50,6 +52,10 @@ const (
 	cooldownStoreSweepLoadFactorPercent = 90
 	cooldownStoreSweepAfter             = time.Second
 	cooldownStoreSweepAt                = maxCooldownStoreEntries * cooldownStoreSweepLoadFactorPercent / 100
+	defaultDialTimeout                  = 30 * time.Second
+	defaultTLSHandshakeTimeout          = 10 * time.Second
+	defaultIdleConnTimeout              = 90 * time.Second
+	defaultExpectContinueTimeout        = time.Second
 	// LLMUnhealthyKey is kept for downstream compatibility.
 	//
 	// Deprecated: runtime LLM health is now tracked outside endpoint metadata.
@@ -88,24 +94,39 @@ type (
 
 	// FilterFactory creates filter instances.
 	FilterFactory struct {
-		cfg       *Config
-		client    http.Client
-		cooldowns *cooldownStore
+		cfg                  *Config
+		client               http.Client
+		requestHeaderTimeout time.Duration
+		cooldowns            *cooldownStore
 	}
 
 	// Filter is the processing entity for each request.
 	Filter struct {
-		client         http.Client
-		scheme         string
-		strategy       *Strategy
-		clusterManager *server.ClusterManager
-		cooldowns      *cooldownStore
+		client               http.Client
+		requestHeaderTimeout time.Duration
+		scheme               string
+		streamIdleTimeout    time.Duration
+		strategy             *Strategy
+		clusterManager       *server.ClusterManager
+		cooldowns            *cooldownStore
 	}
 
 	// Config describes the top-level configuration for the filter.
 	// Note: Strategy-specific configurations are now defined on the endpoints.
 	Config struct {
-		Timeout             time.Duration `yaml:"timeout" json:"timeout,omitempty"`
+		// Timeout bounds complete requests, including response-body reads, when no
+		// granular streaming timeout is configured. Setting ResponseHeaderTimeout or
+		// StreamIdleTimeout disables this deadline so long-lived streams can complete.
+		Timeout time.Duration `yaml:"timeout" json:"timeout,omitempty"`
+		// ResponseHeaderTimeout bounds each attempt through connection acquisition,
+		// request upload, and response headers. When set alone, it disables Timeout
+		// without bounding response-body reads; set StreamIdleTimeout to bound
+		// blocked body reads as well.
+		ResponseHeaderTimeout time.Duration `yaml:"responseHeaderTimeout" json:"responseHeaderTimeout,omitempty"`
+		// StreamIdleTimeout bounds a blocked read from an upstream response body.
+		// Without ResponseHeaderTimeout, the pre-header deadline uses a positive Timeout,
+		// falling back to StreamIdleTimeout only when Timeout is unset.
+		StreamIdleTimeout   time.Duration `yaml:"streamIdleTimeout" json:"streamIdleTimeout,omitempty"`
 		MaxIdleConns        int           `yaml:"maxIdleConns" json:"maxIdleConns,omitempty"`
 		MaxIdleConnsPerHost int           `yaml:"maxIdleConnsPerHost" json:"maxIdleConnsPerHost,omitempty"`
 		MaxConnsPerHost     int           `yaml:"maxConnsPerHost" json:"maxConnsPerHost,omitempty"`
@@ -206,12 +227,41 @@ func (factory *FilterFactory) Apply() error {
 	factory.cfg.Scheme = scheme
 
 	cfg := factory.cfg
+	if cfg.Timeout < 0 || cfg.ResponseHeaderTimeout < 0 || cfg.StreamIdleTimeout < 0 {
+		return fmt.Errorf("%s: timeout values must not be negative", Kind)
+	}
+
+	responseHeaderTimeout := cfg.ResponseHeaderTimeout
+	if responseHeaderTimeout == 0 && cfg.StreamIdleTimeout > 0 {
+		responseHeaderTimeout = cfg.Timeout
+		if responseHeaderTimeout == 0 {
+			responseHeaderTimeout = cfg.StreamIdleTimeout
+		}
+	}
+
+	clientTimeout := cfg.Timeout
+	factory.requestHeaderTimeout = 0
+	if cfg.ResponseHeaderTimeout > 0 || cfg.StreamIdleTimeout > 0 {
+		clientTimeout = 0
+		factory.requestHeaderTimeout = responseHeaderTimeout
+	}
+
+	dialer := &net.Dialer{
+		Timeout:   defaultDialTimeout,
+		KeepAlive: defaultDialTimeout,
+	}
 	factory.client = http.Client{
-		Timeout: cfg.Timeout,
+		Timeout: clientTimeout,
 		Transport: &http.Transport{
-			MaxIdleConns:        cfg.MaxIdleConns,
-			MaxIdleConnsPerHost: cfg.MaxIdleConnsPerHost,
-			MaxConnsPerHost:     cfg.MaxConnsPerHost,
+			DialContext:           dialer.DialContext,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
+			IdleConnTimeout:       defaultIdleConnTimeout,
+			ExpectContinueTimeout: defaultExpectContinueTimeout,
+			MaxIdleConns:          cfg.MaxIdleConns,
+			MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
+			MaxConnsPerHost:       cfg.MaxConnsPerHost,
+			ResponseHeaderTimeout: responseHeaderTimeout,
 		},
 	}
 	return nil
@@ -220,11 +270,13 @@ func (factory *FilterFactory) Apply() error {
 // PrepareFilterChain creates a new Filter instance for a request chain.
 func (factory *FilterFactory) PrepareFilterChain(_ *contexthttp.HttpContext, chain filter.FilterChain) error {
 	f := &Filter{
-		client:         factory.client,
-		scheme:         factory.cfg.Scheme,
-		strategy:       &Strategy{},
-		clusterManager: server.GetClusterManager(),
-		cooldowns:      factory.cooldowns,
+		client:               factory.client,
+		requestHeaderTimeout: factory.requestHeaderTimeout,
+		scheme:               factory.cfg.Scheme,
+		streamIdleTimeout:    factory.cfg.StreamIdleTimeout,
+		strategy:             &Strategy{},
+		clusterManager:       server.GetClusterManager(),
+		cooldowns:            factory.cooldowns,
 	}
 	chain.AppendDecodeFilters(f)
 	return nil
@@ -263,17 +315,26 @@ func (f *Filter) Decode(hc *contexthttp.HttpContext) filter.FilterStatus {
 	// Handle the outcome
 	if err != nil {
 		logger.Infof("[dubbo-go-pixiu] request execution failed after all attempts: %v", err)
+		if resp != nil && hc.Request.Context().Err() == nil {
+			// The joined error may include an earlier failed attempt even when a
+			// later fallback returned a response. Prefer the last response while
+			// the caller's request is still active.
+			hc.SourceResp = resp
+			return filter.Continue
+		}
+		if resp != nil && resp.Body != nil {
+			// Do not retain an upstream response after the caller cancels.
+			_ = resp.Body.Close()
+		}
+
 		var urlErr *url.Error
-		if errors.As(err, &urlErr) && urlErr.Timeout() {
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &urlErr) && urlErr.Timeout()) {
 			errResp := contexthttp.GatewayTimeout.WithError(err)
 			hc.SendLocalReply(errResp.Status, errResp.ToJSON())
-		} else if resp == nil {
-			// This handles errors where no response was ever received (e.g., DNS error, connection refused)
+		} else {
+			// No usable response was received (e.g., DNS error or connection refused).
 			errResp := contexthttp.ServiceUnavailable.WithError(err)
 			hc.SendLocalReply(errResp.Status, errResp.ToJSON())
-		} else {
-			// A response was received, but it was a failure. Pass it along.
-			hc.SourceResp = resp
 		}
 		return filter.Continue // Let the response writer handle the failed response
 	}
@@ -321,20 +382,73 @@ func (f *Filter) assembleRequest(endpoint *model.Endpoint, r *http.Request) (*ht
 		RawQuery: r.URL.RawQuery,
 	}
 
-	req, err := http.NewRequest(r.Method, parsedURL.String(), r.Body)
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, parsedURL.String(), r.Body)
 	if err != nil {
 		return nil, err
 	}
-	// Copy headers from original request
-	req.Header = r.Header
+	// Clone headers from original request to avoid mutating them across retries/fallbacks
+	if r.Header != nil {
+		req.Header = r.Header.Clone()
+	} else {
+		req.Header = make(http.Header)
+	}
 
 	// replace the header value with the endpoint's api key
-	if apiKey := endpoint.LLMMeta.APIKey; apiKey != "" {
-		req.Header.Set(constant.HeaderValueAuthorization, fmt.Sprintf("%s %s", APIKeyPrefix, apiKey))
+	if endpoint.LLMMeta != nil {
+		if apiKey := endpoint.LLMMeta.APIKey; apiKey != "" {
+			req.Header.Set(constant.HeaderValueAuthorization, fmt.Sprintf("%s %s", APIKeyPrefix, apiKey))
+		}
 	}
 	req.Header.Set(constant.HeaderKeyUserAgent, fmt.Sprintf("%s %s", constant.Name, constant.Version))
 
 	return req, nil
+}
+
+// doRequest bounds the attempt until response headers arrive, then transfers
+// cancellation ownership to the body so long-lived streams can continue.
+func (f *Filter) doRequest(req *http.Request) (*http.Response, error) {
+	if f.requestHeaderTimeout == 0 && f.streamIdleTimeout == 0 {
+		return f.client.Do(req)
+	}
+
+	ctx, cancel := context.WithCancelCause(req.Context())
+	bodyOwnsCancel := false
+	defer func() {
+		if !bodyOwnsCancel {
+			cancel(nil)
+		}
+	}()
+	req = req.WithContext(ctx)
+
+	var timer *time.Timer
+	expired := make(chan struct{})
+	if f.requestHeaderTimeout > 0 {
+		timer = time.AfterFunc(f.requestHeaderTimeout, func() {
+			cancel(context.DeadlineExceeded)
+			close(expired)
+		})
+	}
+	resp, err := f.client.Do(req)
+	if timer != nil && !timer.Stop() {
+		// Stop does not wait for an already-running callback. Join it before
+		// handing off the body, so it cannot cancel a successful stream later.
+		<-expired
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		if err == nil && resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, &url.Error{Op: req.Method, URL: req.URL.String(), Err: cause}
+	}
+	if err != nil {
+		return resp, err
+	}
+
+	if resp.Body != nil {
+		resp.Body = newIdleTimeoutReadCloser(resp.Body, f.streamIdleTimeout, func() { cancel(nil) })
+		bodyOwnsCancel = true
+	}
+	return resp, nil
 }
 
 // Strategy is a stateless executor that orchestrates the request lifecycle.
@@ -349,6 +463,10 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 		problems []error
 	)
 
+	if executor.hc.Params == nil {
+		executor.hc.Params = make(map[string]any)
+	}
+
 	// 1. Pick initial endpoint from the cluster based on load balancing.
 	endpoint := executor.clusterManager.PickEndpoint(executor.clusterName, executor.hc)
 	if preferred := getPreferredEndpointID(executor.hc); preferred != "" {
@@ -359,8 +477,8 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 
 	// 2. The main fallback loop. It continues as long as we have a valid endpoint to try.
 	for endpoint != nil {
-		if executor.hc.Params == nil {
-			executor.hc.Params = make(map[string]any)
+		if executor.hc.Request.Context().Err() != nil {
+			break
 		}
 
 		logger.Debugf("[dubbo-go-pixiu] client attempting endpoint [%s: %v]", endpoint.ID, endpoint.Address.GetAddress())
@@ -384,7 +502,12 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 		retryPolicy.Reset()
 
 		// 5. The retry loop for the current endpoint.
-		for retryPolicy.Attempt() {
+		canceled := false
+		for retry.Attempt(executor.hc.Request.Context(), retryPolicy) {
+			if executor.hc.Request.Context().Err() != nil {
+				canceled = true
+				break
+			}
 			var req *http.Request
 			req, err = executor.filter.assembleRequest(endpoint, executor.hc.Request)
 			if err != nil {
@@ -394,7 +517,12 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 				break
 			}
 
-			resp, err = executor.filter.client.Do(req)
+			// Keep the last failure response available until another attempt is
+			// ready. A skipped fallback must not discard the final upstream body.
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			resp, err = executor.filter.doRequest(req)
 
 			attempt := UpstreamAttempt{
 				EndpointID:      endpoint.ID,
@@ -403,11 +531,16 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 			}
 
 			if err != nil {
+				// Client.Do already closes a non-nil body returned with an error.
+				resp = nil
 				logger.Warnf("[dubbo-go-pixiu] request to endpoint [%s: %v] failed: %v", endpoint.ID, endpoint.Address.GetAddress(), err)
 				problems = append(problems, fmt.Errorf("endpoint [%s: %v] retry: request error: %w", endpoint.ID, endpoint.Address.GetAddress(), err))
 				attempt.Success = false
 				attempt.ErrorType = "network_error"
 				attempts = append(attempts, attempt)
+				if errors.Is(err, context.Canceled) || executor.hc.Request.Context().Err() != nil {
+					canceled = true
+				}
 				break
 			}
 
@@ -428,10 +561,24 @@ func (s *Strategy) Execute(executor *RequestExecutor) (*http.Response, error) {
 				endpoint.ID, endpoint.Address.GetAddress(), err, resp.Status)
 		}
 
+		if canceled || executor.hc.Request.Context().Err() != nil {
+			break
+		}
+
 		// 6. If we are here, all retries for the current endpoint are exhausted.
 		// Get the next endpoint for fallback. The loop will terminate if it's nil.
 		executor.markEndpointCooldown(endpoint)
 		endpoint = getNextFallbackEndpoint(endpoint, executor)
+	}
+
+	// Cancellation invalidates any response retained from an earlier attempt.
+	if ctxErr := executor.hc.Request.Context().Err(); ctxErr != nil {
+		problems = append(problems, ctxErr)
+		err = ctxErr
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		resp = nil
 	}
 
 	// 7. If we've exited the loop, all attempts and fallbacks have failed.
@@ -636,4 +783,141 @@ func getNextFallbackEndpoint(currentEndpoint *model.Endpoint, executor *RequestE
 	}
 
 	return nextEndpoint
+}
+
+// idleTimeoutReadCloser cancels the upstream request to interrupt a blocked
+// Read. The cancel function must belong to that request and unblock its body.
+// Close is serialized with Read, including transport wrappers such as gzip.
+type idleTimeoutReadCloser struct {
+	body    io.ReadCloser
+	timeout time.Duration
+	cancel  context.CancelFunc
+
+	readMu sync.Mutex
+	mu     sync.Mutex
+	timer  *time.Timer
+	// readDeadline is zero while no body read is in progress. Checking it in
+	// expire also makes a callback from an earlier read harmless after Reset.
+	readDeadline time.Time
+	closed       bool
+	timedOut     bool
+	eof          bool
+	closeOnce    sync.Once
+	closeErr     error
+}
+
+func newIdleTimeoutReadCloser(body io.ReadCloser, timeout time.Duration, cancel context.CancelFunc) io.ReadCloser {
+	return &idleTimeoutReadCloser{
+		body:    body,
+		timeout: timeout,
+		cancel:  cancel,
+	}
+}
+
+func (r *idleTimeoutReadCloser) closeBody() error {
+	r.closeOnce.Do(func() {
+		r.closeErr = r.body.Close()
+	})
+	return r.closeErr
+}
+
+func (r *idleTimeoutReadCloser) timeoutError() error {
+	return fmt.Errorf("stream idle timeout after %s: %w", r.timeout, context.DeadlineExceeded)
+}
+
+func (r *idleTimeoutReadCloser) expire() {
+	r.mu.Lock()
+	if r.closed || r.timedOut || r.readDeadline.IsZero() {
+		r.mu.Unlock()
+		return
+	}
+	if remaining := time.Until(r.readDeadline); remaining > 0 {
+		r.timer.Reset(remaining)
+		r.mu.Unlock()
+		return
+	}
+	r.timedOut = true
+	r.readDeadline = time.Time{}
+	r.mu.Unlock()
+	r.cancel()
+}
+
+func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
+	r.readMu.Lock()
+	defer r.readMu.Unlock()
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if r.eof {
+		r.mu.Unlock()
+		return 0, io.EOF
+	}
+	if r.timedOut {
+		r.mu.Unlock()
+		return 0, r.timeoutError()
+	}
+	if len(p) == 0 {
+		r.mu.Unlock()
+		return 0, nil
+	}
+
+	if r.timeout > 0 {
+		r.readDeadline = time.Now().Add(r.timeout)
+		if r.timer == nil {
+			r.timer = time.AfterFunc(r.timeout, r.expire)
+		} else {
+			r.timer.Reset(r.timeout)
+		}
+	}
+	r.mu.Unlock()
+
+	n, err := r.body.Read(p)
+
+	r.mu.Lock()
+	r.readDeadline = time.Time{}
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	if err == io.EOF {
+		// EOF is definitive completion, even if the idle timer expired while
+		// this read was finishing. Preserve it on subsequent reads as well.
+		r.eof = true
+	}
+	timedOut := r.timedOut
+	closed := r.closed
+	r.mu.Unlock()
+
+	if closed || timedOut {
+		// Cancel before Close even if expire has not yet called cancel. The
+		// underlying Read has returned and cannot race with body.Close here.
+		r.cancel()
+		_ = r.closeBody()
+	}
+	if closed {
+		return n, net.ErrClosed
+	}
+	if timedOut && err != io.EOF {
+		return n, r.timeoutError()
+	}
+	return n, err
+}
+
+func (r *idleTimeoutReadCloser) Close() error {
+	r.mu.Lock()
+	r.closed = true
+	r.readDeadline = time.Time{}
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	r.mu.Unlock()
+
+	// Cancellation must unblock the active transport Read before Close waits
+	// for it. Neither the timer nor Close calls body.Close concurrently with it.
+	r.cancel()
+	r.readMu.Lock()
+	defer r.readMu.Unlock()
+	return r.closeBody()
 }
