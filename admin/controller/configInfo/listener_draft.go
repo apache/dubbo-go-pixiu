@@ -59,6 +59,7 @@ type listenerDraftService interface {
 var (
 	newListenerDraftService             = func() (listenerDraftService, error) { return logic.NewAdminListenerDraftStore() }
 	errListenerExpectedRevisionRequired = errors.New("positive expectedRevision is required")
+	errListenerHistoryRevisionRequired  = errors.New("positive history revision is required")
 )
 
 type listenerDraftRequest struct {
@@ -273,9 +274,9 @@ func GetListenerDraftDiff(c *gin.Context) {
 }
 
 func PublishListenerDraft(c *gin.Context) {
-	revision, err := listenerExpectedRevision(c)
-	if err != nil || revision <= 0 {
-		writeListenerDraftError(c, errListenerExpectedRevisionRequired)
+	revision, err := resolveListenerExpectedRevision(c, 0)
+	if err != nil {
+		writeListenerDraftError(c, err)
 		return
 	}
 	store, err := newListenerDraftService()
@@ -306,14 +307,14 @@ func GetListenerHistory(c *gin.Context) {
 }
 
 func RollbackListenerDraft(c *gin.Context) {
-	historyRevision, err := strconv.ParseInt(strings.TrimSpace(c.Query("revision")), 10, 64)
-	if err != nil || historyRevision <= 0 {
-		writeListenerDraftError(c, errors.New("positive history revision is required"))
+	historyRevision, err := parseListenerHistoryRevision(c)
+	if err != nil {
+		writeListenerDraftError(c, err)
 		return
 	}
-	expectedRevision, err := listenerExpectedRevision(c)
-	if err != nil || expectedRevision <= 0 {
-		writeListenerDraftError(c, errListenerExpectedRevisionRequired)
+	expectedRevision, err := resolveListenerExpectedRevision(c, 0)
+	if err != nil {
+		writeListenerDraftError(c, err)
 		return
 	}
 	store, err := newListenerDraftService()
@@ -330,9 +331,9 @@ func RollbackListenerDraft(c *gin.Context) {
 }
 
 func DeleteListenerDraft(c *gin.Context) {
-	revision, err := listenerExpectedRevision(c)
-	if err != nil || revision <= 0 {
-		writeListenerDraftError(c, errListenerExpectedRevisionRequired)
+	revision, err := resolveListenerExpectedRevision(c, 0)
+	if err != nil {
+		writeListenerDraftError(c, err)
 		return
 	}
 	store, err := newListenerDraftService()
@@ -345,6 +346,21 @@ func DeleteListenerDraft(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, adminconfig.WithRet("delete listener draft success!"))
+}
+
+func parseListenerHistoryRevision(c *gin.Context) (int64, error) {
+	value := strings.TrimSpace(c.Query("revision"))
+	if value == "" {
+		return 0, errListenerHistoryRevisionRequired
+	}
+	revision, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("history revision %q is invalid", value)
+	}
+	if revision <= 0 {
+		return 0, errListenerHistoryRevisionRequired
+	}
+	return revision, nil
 }
 
 func resolveListenerExpectedRevision(c *gin.Context, bodyRevision int64) (int64, error) {

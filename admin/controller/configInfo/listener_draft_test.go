@@ -227,3 +227,80 @@ func TestListenerValidatePreviewPublishRollbackAndDeleteEndpoints(t *testing.T) 
 	require.Equal(t, adminconfig.OK, delResp.Code)
 	require.Equal(t, int64(13), fake.seenRevision)
 }
+
+func TestListenerRevisionParsingPreservesInvalidFormatErrors(t *testing.T) {
+	previous := newListenerDraftService
+	fake := &fakeListenerDraftService{draft: logic.ListenerDraft{ID: "0123456789abcdef0123456789abcdef", Revision: 11}}
+	newListenerDraftService = func() (listenerDraftService, error) { return fake, nil }
+	t.Cleanup(func() { newListenerDraftService = previous })
+
+	cases := []struct {
+		name    string
+		method  string
+		target  string
+		headers map[string]string
+		handler gin.HandlerFunc
+		wantMsg string
+	}{
+		{
+			name:    "publish invalid expectedRevision",
+			method:  http.MethodPut,
+			target:  "/config/api/listener/publish?id=" + fake.draft.ID + "&expectedRevision=abc",
+			handler: PublishListenerDraft,
+			wantMsg: `expectedRevision "abc" is invalid`,
+		},
+		{
+			name:    "publish missing expectedRevision",
+			method:  http.MethodPut,
+			target:  "/config/api/listener/publish?id=" + fake.draft.ID,
+			handler: PublishListenerDraft,
+			wantMsg: "positive expectedRevision is required",
+		},
+		{
+			name:    "rollback invalid history revision",
+			method:  http.MethodPut,
+			target:  "/config/api/listener/rollback?id=" + fake.draft.ID + "&revision=abc&expectedRevision=11",
+			handler: RollbackListenerDraft,
+			wantMsg: `history revision "abc" is invalid`,
+		},
+		{
+			name:    "rollback non-positive history revision",
+			method:  http.MethodPut,
+			target:  "/config/api/listener/rollback?id=" + fake.draft.ID + "&revision=0&expectedRevision=11",
+			handler: RollbackListenerDraft,
+			wantMsg: "positive history revision is required",
+		},
+		{
+			name:    "rollback invalid expectedRevision header",
+			method:  http.MethodPut,
+			target:  "/config/api/listener/rollback?id=" + fake.draft.ID + "&revision=3",
+			headers: map[string]string{"If-Match": `"bad"`},
+			handler: RollbackListenerDraft,
+			wantMsg: `expectedRevision "bad" is invalid`,
+		},
+		{
+			name:    "delete invalid expectedRevision",
+			method:  http.MethodDelete,
+			target:  "/config/api/listener/draft?id=" + fake.draft.ID + "&expectedRevision=xyz",
+			handler: DeleteListenerDraft,
+			wantMsg: `expectedRevision "xyz" is invalid`,
+		},
+		{
+			name:    "delete non-positive expectedRevision",
+			method:  http.MethodDelete,
+			target:  "/config/api/listener/draft?id=" + fake.draft.ID + "&expectedRevision=0",
+			handler: DeleteListenerDraft,
+			wantMsg: "positive expectedRevision is required",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := invokeListenerHandler(t, tc.method, tc.target, nil, tc.headers, tc.handler)
+			require.Equal(t, adminconfig.ERR, resp.Code)
+			var msg string
+			require.NoError(t, json.Unmarshal(resp.Data, &msg))
+			require.Equal(t, tc.wantMsg, msg)
+		})
+	}
+}
