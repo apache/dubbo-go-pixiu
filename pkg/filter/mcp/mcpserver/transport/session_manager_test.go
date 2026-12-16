@@ -22,6 +22,7 @@ import (
 	"io"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -609,5 +610,103 @@ func TestConcurrentSessionAccess(t *testing.T) {
 	// Wait for all goroutines
 	for i := 0; i < 3; i++ {
 		<-done
+	}
+}
+
+func TestMCPSession_FlushToolsListChangedSerializesAndFlushesNewerVersion(t *testing.T) {
+	sm := NewSessionManager()
+	defer sm.Stop()
+
+	session, err := sm.CreateSession()
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := session.FlushToolsListChanged(nil); err == nil {
+		t.Fatal("expected error for nil send callback")
+	}
+
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	if _, err := session.AttachStream(writer); err != nil {
+		t.Fatalf("attach stream: %v", err)
+	}
+
+	// Single pending version flushed by multiple concurrent callers must invoke send once.
+	session.MarkToolsListChangedPending()
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var sends atomic.Int32
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errCh <- session.FlushToolsListChanged(func() error {
+				if sends.Add(1) == 1 {
+					close(firstEntered)
+					<-releaseFirst
+				}
+				return nil
+			})
+		}()
+	}
+
+	select {
+	case <-firstEntered:
+	case <-time.After(time.Second):
+		t.Fatal("first flush never entered send callback")
+	}
+	close(releaseFirst)
+	wg.Wait()
+	close(errCh)
+	for flushErr := range errCh {
+		if flushErr != nil {
+			t.Fatalf("unexpected flush error: %v", flushErr)
+		}
+	}
+	if got := sends.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 send for single pending version, got %d", got)
+	}
+
+	// A newer version marked while send #1 is in flight must also be flushed.
+	session.MarkToolsListChangedPending()
+	sends.Store(0)
+	inFlight := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- session.FlushToolsListChanged(func() error {
+			if sends.Add(1) == 1 {
+				close(inFlight)
+				<-releaseInFlight
+			}
+			return nil
+		})
+	}()
+
+	select {
+	case <-inFlight:
+	case <-time.After(time.Second):
+		t.Fatal("expected in-flight send to start")
+	}
+	session.MarkToolsListChangedPending()
+	close(releaseInFlight)
+
+	select {
+	case flushErr := <-flushDone:
+		if flushErr != nil {
+			t.Fatalf("unexpected flush error: %v", flushErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("flush did not complete in time")
+	}
+	if got := sends.Load(); got != 2 {
+		t.Fatalf("expected 2 sends when newer version arrived mid-flight, got %d", got)
+	}
+	if _, pending := session.PendingToolsListChangedVersion(); pending {
+		t.Fatal("expected no pending version after flush")
 	}
 }

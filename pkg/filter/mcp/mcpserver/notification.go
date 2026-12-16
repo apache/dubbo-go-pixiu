@@ -46,11 +46,7 @@ func flushToolsListChangedNotification(sseHandler *transport.SSEHandler, session
 	if sseHandler == nil {
 		return fmt.Errorf("SSE handler not configured")
 	}
-	for {
-		version, pending := session.PendingToolsListChangedVersion()
-		if !pending || !session.HasPipeWriter() {
-			return nil
-		}
+	return session.FlushToolsListChanged(func() error {
 		notification := map[string]any{
 			"jsonrpc": "2.0",
 			"method":  toolsListChangedMethod,
@@ -58,7 +54,7 @@ func flushToolsListChangedNotification(sseHandler *transport.SSEHandler, session
 		if err := sseHandler.SendSSEMessage(session, notification); err != nil {
 			return err
 		}
-		session.MarkToolsListChangedNotified(version)
 		logger.Debugf("[dubbo-go-pixiu] mcp server sent tools/list_changed")
-	}
+		return nil
+	})
 }
