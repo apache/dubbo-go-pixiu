@@ -65,6 +65,7 @@ type pluginGroupDraftService interface {
 var (
 	newPluginGroupDraftService             = func() (pluginGroupDraftService, error) { return logic.NewAdminPluginGroupDraftStore() }
 	errPluginGroupExpectedRevisionRequired = errors.New("positive expectedRevision is required")
+	errPluginGroupHistoryRevisionRequired  = errors.New("positive history revision is required")
 	errPluginGroupRequestTooLarge          = errors.New("plugin group request exceeds size limit")
 	errPluginGroupRequestEmpty             = errors.New("plugin group request body is empty")
 )
@@ -378,9 +379,9 @@ func GetPluginGroupDraftDiff(c *gin.Context) {
 }
 
 func PublishPluginGroupDraft(c *gin.Context) {
-	revision, err := pluginGroupExpectedRevision(c)
-	if err != nil || revision <= 0 {
-		writePluginGroupDraftError(c, errPluginGroupExpectedRevisionRequired)
+	revision, err := resolvePluginGroupExpectedRevision(c, 0)
+	if err != nil {
+		writePluginGroupDraftError(c, err)
 		return
 	}
 	store, err := newPluginGroupDraftService()
@@ -411,14 +412,14 @@ func GetPluginGroupHistory(c *gin.Context) {
 }
 
 func RollbackPluginGroupDraft(c *gin.Context) {
-	historyRevision, err := strconv.ParseInt(strings.TrimSpace(c.Query("revision")), 10, 64)
-	if err != nil || historyRevision <= 0 {
-		writePluginGroupDraftError(c, errors.New("positive history revision is required"))
+	historyRevision, err := parsePluginGroupHistoryRevision(c)
+	if err != nil {
+		writePluginGroupDraftError(c, err)
 		return
 	}
-	expectedRevision, err := pluginGroupExpectedRevision(c)
-	if err != nil || expectedRevision <= 0 {
-		writePluginGroupDraftError(c, errPluginGroupExpectedRevisionRequired)
+	expectedRevision, err := resolvePluginGroupExpectedRevision(c, 0)
+	if err != nil {
+		writePluginGroupDraftError(c, err)
 		return
 	}
 	store, err := newPluginGroupDraftService()
@@ -435,9 +436,9 @@ func RollbackPluginGroupDraft(c *gin.Context) {
 }
 
 func DeletePluginGroupDraft(c *gin.Context) {
-	revision, err := pluginGroupExpectedRevision(c)
-	if err != nil || revision <= 0 {
-		writePluginGroupDraftError(c, errPluginGroupExpectedRevisionRequired)
+	revision, err := resolvePluginGroupExpectedRevision(c, 0)
+	if err != nil {
+		writePluginGroupDraftError(c, err)
 		return
 	}
 	store, err := newPluginGroupDraftService()
@@ -450,6 +451,21 @@ func DeletePluginGroupDraft(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, adminconfig.WithRet("delete plugin group draft success!"))
+}
+
+func parsePluginGroupHistoryRevision(c *gin.Context) (int64, error) {
+	value := strings.TrimSpace(c.Query("revision"))
+	if value == "" {
+		return 0, errPluginGroupHistoryRevisionRequired
+	}
+	revision, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("history revision %q is invalid", value)
+	}
+	if revision <= 0 {
+		return 0, errPluginGroupHistoryRevisionRequired
+	}
+	return revision, nil
 }
 
 func resolvePluginGroupExpectedRevision(c *gin.Context, bodyRevision int64) (int64, error) {

@@ -354,3 +354,80 @@ func TestPluginGroupFormRequestSizeLimits(t *testing.T) {
 	require.Equal(t, adminconfig.ERR, validateMPTooLarge.Code)
 	require.Contains(t, string(validateMPTooLarge.Data), "exceeds size limit")
 }
+
+func TestPluginGroupRevisionParsingPreservesInvalidFormatErrors(t *testing.T) {
+	previous := newPluginGroupDraftService
+	fake := &fakePluginGroupDraftService{draft: logic.PluginGroupDraft{ID: "0123456789abcdef0123456789abcdef", Revision: 9}}
+	newPluginGroupDraftService = func() (pluginGroupDraftService, error) { return fake, nil }
+	t.Cleanup(func() { newPluginGroupDraftService = previous })
+
+	cases := []struct {
+		name    string
+		method  string
+		target  string
+		headers map[string]string
+		handler gin.HandlerFunc
+		wantMsg string
+	}{
+		{
+			name:    "publish invalid expectedRevision",
+			method:  http.MethodPut,
+			target:  "/config/api/plugin_group/publish?id=" + fake.draft.ID + "&expectedRevision=abc",
+			handler: PublishPluginGroup,
+			wantMsg: `expectedRevision "abc" is invalid`,
+		},
+		{
+			name:    "publish missing expectedRevision",
+			method:  http.MethodPut,
+			target:  "/config/api/plugin_group/publish?id=" + fake.draft.ID,
+			handler: PublishPluginGroup,
+			wantMsg: "positive expectedRevision is required",
+		},
+		{
+			name:    "rollback invalid history revision",
+			method:  http.MethodPut,
+			target:  "/config/api/plugin_group/rollback?id=" + fake.draft.ID + "&revision=abc&expectedRevision=9",
+			handler: RollbackPluginGroupDraft,
+			wantMsg: `history revision "abc" is invalid`,
+		},
+		{
+			name:    "rollback non-positive history revision",
+			method:  http.MethodPut,
+			target:  "/config/api/plugin_group/rollback?id=" + fake.draft.ID + "&revision=0&expectedRevision=9",
+			handler: RollbackPluginGroupDraft,
+			wantMsg: "positive history revision is required",
+		},
+		{
+			name:    "rollback invalid expectedRevision header",
+			method:  http.MethodPut,
+			target:  "/config/api/plugin_group/rollback?id=" + fake.draft.ID + "&revision=2",
+			headers: map[string]string{"If-Match": `"bad"`},
+			handler: RollbackPluginGroupDraft,
+			wantMsg: `expectedRevision "bad" is invalid`,
+		},
+		{
+			name:    "delete invalid expectedRevision",
+			method:  http.MethodDelete,
+			target:  "/config/api/plugin_group/draft?id=" + fake.draft.ID + "&expectedRevision=xyz",
+			handler: DeletePluginGroupDraft,
+			wantMsg: `expectedRevision "xyz" is invalid`,
+		},
+		{
+			name:    "delete non-positive expectedRevision",
+			method:  http.MethodDelete,
+			target:  "/config/api/plugin_group/draft?id=" + fake.draft.ID + "&expectedRevision=0",
+			handler: DeletePluginGroupDraft,
+			wantMsg: "positive expectedRevision is required",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := invokePluginGroupHandler(t, tc.method, tc.target, nil, tc.headers, tc.handler)
+			require.Equal(t, adminconfig.ERR, resp.Code)
+			var msg string
+			require.NoError(t, json.Unmarshal(resp.Data, &msg))
+			require.Equal(t, tc.wantMsg, msg)
+		})
+	}
+}
