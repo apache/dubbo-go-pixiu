@@ -508,3 +508,26 @@ ready 只有在 xDS 端口已监听且至少一个快照成功发布时为 true�
 更新时必须提供正数 `expectedRevision`，也可通过 `If-Match` 或 JSON 包装对象 `{ "object": <AdminCluster>, "expectedRevision": 7 }` 传递。并发冲突返回 `10003`；校验失败返回 `10002`，字段路径位于 `data.issues`。保存、校验、预览、状态、diff 和历史查询不会写 runtime 键；发布和回滚在一次 etcd 事务中更新 runtime、草稿来源、历史和并发标记。已发布 Listener 引用的 Cluster 不允许改名或删除；旧 Cluster/Listener CRUD 也使用同一并发标记。旧接口直接修改后，先前建立的草稿会变为过期；需要删除该草稿，并从当前 runtime Cluster 重新建立草稿后再发布。旧 CRUD 写入不追加生命周期历史。etcd 发布成功后仍需等待 xDS 传播至网关。
 
 发布历史按稳定的 runtime Cluster ID 存储。删除草稿不会删除历史，从同一个已发布 Cluster 重新建立草稿后仍可查询和回滚旧版本。`validate` 和 `preview` 会检查 runtime 名称是否重复；编辑现有 Cluster 时可通过可选的 `id=<draftId>` 参数，让服务端识别它自己的名称。发布事务会再次检查唯一性。
+
+## Listener 草稿与生命周期
+
+旧 `/config/api/listener` CRUD 接口的请求、响应格式保持不变。新草稿使用独立的随机 ID，允许保存 `metadata.name` 为空或字段不完整的对象。`sourceName` 通过服务端已有的 runtime Listener 键（`<root>/listeners/<name>`）关联已发布配置。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/config/api/listener/schema` | 返回只包含 AdminListener 的 Schema 数组 |
+| POST | `/config/api/listener/draft` | 从 AdminListener JSON/YAML 创建草稿，允许业务校验失败 |
+| POST | `/config/api/listener/draft?sourceName=http-gateway` | 从已发布 Listener `http-gateway` 建立草稿；请求体为空 |
+| PUT | `/config/api/listener/draft?id=<draftId>&expectedRevision=<revision>` | 按 etcd revision 条件更新草稿 |
+| GET | `/config/api/listener/draft/detail?id=<draftId>` | 读取草稿 |
+| GET | `/config/api/listener/draft/list` | 列出草稿 |
+| POST | `/config/api/listener/validate` | 严格校验 Schema、xDS 过滤器配置兼容性、唯一性与 Cluster 引用，不保存 |
+| POST | `/config/api/listener/preview` | 严格校验并预览运行态 Listener YAML（`socket-address`、`route_config`、`http_filters`） |
+| GET | `/config/api/listener/status?id=<draftId>` | 查看草稿、已发布 revision 和脏状态 |
+| GET | `/config/api/listener/diff?id=<draftId>` | 比较草稿与关联的 runtime Listener |
+| PUT | `/config/api/listener/publish?id=<draftId>&expectedRevision=<revision>` | 校验后在一次 etcd 事务中发布到 `<root>/listeners/<name>` |
+| GET | `/config/api/listener/history?id=<draftId>` | 按时间顺序列出不可变的已发布版本 |
+| PUT | `/config/api/listener/rollback?id=<draftId>&revision=<historyRevision>&expectedRevision=<draftRevision>` | 按草稿 revision 校验后恢复并发布历史版本 |
+| DELETE | `/config/api/listener/draft?id=<draftId>&expectedRevision=<revision>` | 只删除草稿，保留已发布 Listener |
+
+更新时必须提供正数 `expectedRevision`，也可通过 `If-Match` 或 JSON 包装对象 `{ "object": <AdminListener>, "expectedRevision": 7 }` 传递。并发冲突返回 `10003`；校验失败返回 `10002`，字段路径位于 `data.issues`。Listener 的发布与回滚与 Cluster 写入及旧 Listener CRUD 共用同一并发代际标记（`<root>/unpublished/cluster-generation`），确保 Listener 名称唯一、`address:port` 监听地址唯一、已发布 Listener 不可改名，并在 `spec.routes` 非空时严格校验引用的 Cluster 已发布（空 `routes` 仍允许用于 `apiconfig`/Dubbo 场景）。历史按运行时 Listener 名称（`<root>/history/listeners/<name>/<rev>`）存储，删除草稿不会丢失历史。
