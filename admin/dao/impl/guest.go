@@ -281,6 +281,6 @@ func (d *GuestDao) Register(username, password string) error {
 	return tx.Commit()
 }
 
-func (d *GuestDao) CheckLogin() {
-	panic("implement me")
+func (d *GuestDao) CheckLogin() error {
+	return dao.ErrSessionValidationNotImplemented
 }

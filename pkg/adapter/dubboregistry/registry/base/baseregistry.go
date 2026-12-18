@@ -18,6 +18,7 @@
 package baseregistry
 
 import (
+	"maps"
 	"sync"
 )
 
@@ -64,10 +65,11 @@ func (s *SvcListeners) RemoveListener(id string) {
 	delete(s.listeners, id)
 }
 
+// GetAllListener returns a snapshot that can be iterated after the lock is released.
 func (s *SvcListeners) GetAllListener() map[string]registry.Listener {
 	s.listenerLock.Lock()
 	defer s.listenerLock.Unlock()
-	return s.listeners
+	return maps.Clone(s.listeners)
 }
 
 type BaseRegistry struct {
