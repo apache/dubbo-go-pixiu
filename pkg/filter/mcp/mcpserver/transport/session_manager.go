@@ -67,6 +67,10 @@ type MCPSession struct {
 	toolListChangeVersion       uint64
 	lastNotifiedToolListVersion uint64
 
+	// toolsListFlushMu serializes pending tools/list_changed flushes per session.
+	// Lock order: toolsListFlushMu -> mu / streamMu -> stream.writeMu.
+	toolsListFlushMu sync.Mutex
+
 	streamMu  sync.Mutex
 	streamSeq StreamToken
 	stream    *streamAttachment
@@ -469,6 +473,29 @@ func (s *MCPSession) MarkToolsListChangedNotified(version uint64) {
 		s.lastNotifiedToolListVersion = version
 	}
 	s.mu.Unlock()
+}
+
+// FlushToolsListChanged serializes pending notifications/tools/list_changed
+// delivery for this session so concurrent flush callers never emit duplicate
+// frames for the same version, while newer versions marked during an in-flight
+// write are still flushed before returning.
+func (s *MCPSession) FlushToolsListChanged(send func() error) error {
+	if send == nil {
+		return fmt.Errorf("SSE flush callback is nil")
+	}
+	s.toolsListFlushMu.Lock()
+	defer s.toolsListFlushMu.Unlock()
+
+	for {
+		version, pending := s.PendingToolsListChangedVersion()
+		if !pending || !s.HasPipeWriter() {
+			return nil
+		}
+		if err := send(); err != nil {
+			return err
+		}
+		s.MarkToolsListChangedNotified(version)
+	}
 }
 
 // AttachStream installs a new SSE stream and closes the previous stream, if any.
