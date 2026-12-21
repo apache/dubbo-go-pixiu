@@ -108,3 +108,55 @@ func TestMQSubscriptionOutlivesRegistrationRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestMQSubscribeDoesNotHoldClientLockDuringKafkaSetup(t *testing.T) {
+	facade, _ := newTestFacade(t)
+	setupStarted := make(chan struct{})
+	releaseSetup := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	var err error
+	mqClient := &Client{
+		ctx:    ctx,
+		cancel: cancel,
+		consumers: &consumerFacades{
+			byGroup: make(map[string]ConsumerFacade),
+		},
+		consumerFacadeFactory: func(KafkaConsumerConfig, string) (*KafkaConsumerFacade, error) {
+			close(setupStarted)
+			<-releaseSetup
+			return facade, nil
+		},
+	}
+	defer cancel()
+
+	subscribeDone := make(chan error, 1)
+	go func() {
+		subscribeDone <- mqClient.subscribe(MQSubscribeRequest{
+			ConsumerGroup: "slow-setup-group",
+			TopicList:     []string{"topic"},
+		})
+	}()
+	select {
+	case <-setupStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Kafka setup did not start")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- mqClient.Close() }()
+	select {
+	case err = <-closeDone:
+		require.NoError(t, err, "Close must not wait for Kafka setup while holding consumers.mu")
+	case <-time.After(1 * time.Second):
+		t.Fatal("Close blocked while Kafka setup was in progress")
+	}
+
+	close(releaseSetup)
+	select {
+	case err = <-subscribeDone:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(3 * time.Second):
+		t.Fatal("subscribe did not finish after Kafka setup was released")
+	}
+	require.Empty(t, mqClient.consumers.byGroup)
+}
