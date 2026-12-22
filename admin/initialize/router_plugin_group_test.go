@@ -31,35 +31,30 @@ func TestPluginGroupPublishRouteRegistered(t *testing.T) {
 }
 
 func TestPluginGroupDraftAndCRUDRoutesRegistered(t *testing.T) {
-	want := map[string]bool{
-		"GET /config/api/plugin_group/list":         false,
-		"GET /config/api/plugin_group/detail":       false,
-		"POST /config/api/plugin_group":             false,
-		"PUT /config/api/plugin_group":              false,
-		"DELETE /config/api/plugin_group":           false,
-		"GET /config/api/plugin_group/schema":       false,
-		"GET /config/api/plugin_group/draft/list":   false,
-		"GET /config/api/plugin_group/draft/detail": false,
-		"POST /config/api/plugin_group/draft":       false,
-		"PUT /config/api/plugin_group/draft":        false,
-		"POST /config/api/plugin_group/validate":    false,
-		"POST /config/api/plugin_group/preview":     false,
-		"GET /config/api/plugin_group/status":       false,
-		"GET /config/api/plugin_group/diff":         false,
-		"PUT /config/api/plugin_group/publish":      false,
-		"GET /config/api/plugin_group/history":      false,
-		"PUT /config/api/plugin_group/rollback":     false,
-		"DELETE /config/api/plugin_group/draft":     false,
+	want := map[string]struct{}{
+		"GET /config/api/plugin_group/list":         {},
+		"GET /config/api/plugin_group/detail":       {},
+		"POST /config/api/plugin_group":             {},
+		"PUT /config/api/plugin_group":              {},
+		"DELETE /config/api/plugin_group":           {},
+		"GET /config/api/plugin_group/schema":       {},
+		"GET /config/api/plugin_group/draft/list":   {},
+		"GET /config/api/plugin_group/draft/detail": {},
+		"POST /config/api/plugin_group/draft":       {},
+		"PUT /config/api/plugin_group/draft":        {},
+		"POST /config/api/plugin_group/validate":    {},
+		"POST /config/api/plugin_group/preview":     {},
+		"GET /config/api/plugin_group/status":       {},
+		"GET /config/api/plugin_group/diff":         {},
+		"PUT /config/api/plugin_group/publish":      {},
+		"GET /config/api/plugin_group/history":      {},
+		"PUT /config/api/plugin_group/rollback":     {},
+		"DELETE /config/api/plugin_group/draft":     {},
 	}
 	for _, route := range Routers().Routes() {
-		key := route.Method + " " + route.Path
-		if _, exists := want[key]; exists {
-			want[key] = true
-		}
+		delete(want, route.Method+" "+route.Path)
 	}
-	for key, registered := range want {
-		if !registered {
-			t.Errorf("route %s is not registered", key)
-		}
+	for key := range want {
+		t.Errorf("route %s is not registered", key)
 	}
 }
