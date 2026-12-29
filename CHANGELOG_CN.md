@@ -4,6 +4,14 @@
 
 ## 未发布
 
+### Admin API
+
+* AdminRouteBinding 新增不可变发布历史和回滚接口。旧版 Resource/Method 删除接口
+  不再能删除已发布 AdminRouteBinding 所属的运行时记录；过期的路径修改和回滚会被
+  拒绝，避免覆盖并发编辑。
+* 旧版 Resource 创建现在会原子镜像发布和草稿记录。旧版 Method 更新接口仍兼容
+  YAML 请求体中的 ID；`methodId` 查询参数继续保持可选。
+
 ### xDS
 
 * Admin 快照发布现在会保留 last-good 状态、报告监听可用性，并可靠处理
@@ -13,6 +21,18 @@
 
 ### 兼容性说明
 
+* LLM Proxy 配置 `responseHeaderTimeout` 或 `streamIdleTimeout` 后，会关闭旧
+  `timeout` 的总请求期限。仅配置 `responseHeaderTimeout` 时，Filter 不再限制响应体
+  读取时间；可配置 `streamIdleTimeout` 限制阻塞读取。未显式配置响应头超时时，
+  `streamIdleTimeout` 优先使用正值 `timeout` 作为响应头等待期限；`timeout` 未设置
+  时才回退到自身的值。该有效超时覆盖获取连接、上传请求和等待响应头；收到响应头后
+  即解除，不限制正常流式响应的总时长。
+* 对所有 HTTP Filter，缓冲上游非流式响应体时发生的读取超时现在返回 HTTP `504`，
+  此前为 `500`。失败的响应体会被关闭，其上游状态码和响应头不会透传。
+* 启用优雅关闭时，只要任一 Listener 关闭报错或整体关闭超时，网关现在都会以
+  `1` 退出，收到 SIGTERM 后也适用。成功关闭仍以 `0` 退出；此前关闭报错和超时
+  也以 `0` 退出。升级前请根据[关闭部署说明](docs/user/start.md#graceful-shutdown-and-exit-status)
+  检查编排及告警规则。
 * Listener 构建改为 fail-closed：非法 Network/HTTP Filter 会阻止静态 Listener
   启动，并使 xDS 更新被 NACK。旧行为可能静默跳过非法 Filter。
 * 已有出树 `ListenerService` 实现仍可编译，但要接收 xDS Listener 更新，必须额外

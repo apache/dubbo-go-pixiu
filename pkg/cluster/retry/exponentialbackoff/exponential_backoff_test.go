@@ -18,6 +18,7 @@
 package exponentialbackoff
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -194,5 +195,20 @@ func TestExponentialBackoffRetry_Reset(t *testing.T) {
 	}
 	if policy.Attempt() {
 		t.Fatal("policy allowed too many attempts in second cycle after reset")
+	}
+}
+
+func TestCanceledAttemptDoesNotConsumeRetry(t *testing.T) {
+	policy := &ExponentialBackoffRetry{MaxAttempts: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if policy.AttemptContext(ctx) {
+		t.Fatal("canceled context must not permit an attempt")
+	}
+	if !policy.Attempt() {
+		t.Fatal("cancellation must not consume an attempt")
+	}
+	if policy.Attempt() {
+		t.Fatal("attempt limit must still be enforced")
 	}
 }

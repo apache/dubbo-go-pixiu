@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -419,10 +420,15 @@ func TestHandleGetRequest_OverlappingStreamsOldDetachDoesNotClearNew(t *testing.
 		t.Fatal("old stream goroutine detached the replacement stream")
 	}
 
+	if respA, ok := httpCtxA.SourceResp.(*http.Response); ok {
+		defer respA.Body.Close()
+	}
+
 	respB, ok := httpCtxB.SourceResp.(*http.Response)
 	if !ok {
 		t.Fatal("second SourceResp should be *http.Response")
 	}
+	defer respB.Body.Close()
 	notificationCh := make(chan string, 1)
 	go func() {
 		buf := make([]byte, 512)
@@ -441,6 +447,75 @@ func TestHandleGetRequest_OverlappingStreamsOldDetachDoesNotClearNew(t *testing.
 	case <-time.After(time.Second):
 		t.Fatal("replacement stream did not receive notification")
 	}
+}
+
+func TestFlushToolsListChanged_ConcurrentCallersSendSingleFrame(t *testing.T) {
+	mcpFilter := createTestFilter(t)
+	defer mcpFilter.sessionManager.Stop()
+
+	session, err := mcpFilter.sessionManager.CreateSession()
+	require.NoError(t, err)
+
+	pipeReader, pipeWriter := io.Pipe()
+	defer pipeReader.Close()
+	_, err = session.AttachStream(pipeWriter)
+	require.NoError(t, err)
+
+	var received []string
+	var recvMu sync.Mutex
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		buf := make([]byte, 512)
+		for {
+			n, readErr := pipeReader.Read(buf)
+			if n > 0 {
+				recvMu.Lock()
+				received = append(received, string(buf[:n]))
+				recvMu.Unlock()
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+
+	session.MarkToolsListChangedPending()
+	const callers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			mcpFilter.flushPendingToolsListChanged(session)
+		}()
+	}
+	close(start)
+
+	flushed := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(flushed)
+	}()
+	select {
+	case <-flushed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent tools/list_changed flush deadlocked")
+	}
+
+	_ = pipeWriter.Close()
+	select {
+	case <-readerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pipe reader did not exit after writer close")
+	}
+
+	recvMu.Lock()
+	defer recvMu.Unlock()
+	require.Len(t, received, 1, "single tools/list_changed version must emit exactly one SSE frame")
+	require.Contains(t, received[0], toolsListChangedMethod)
 }
 
 func TestSendServerNotification(t *testing.T) {

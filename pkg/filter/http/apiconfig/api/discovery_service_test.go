@@ -201,3 +201,20 @@ func TestResourceDeleteKeepsAnotherMethodAtSamePath(t *testing.T) {
 		t.Fatal("POST route was removed with GET resource")
 	}
 }
+
+func TestInitAPIsFromConfigRegistersListenerOnEmptyResources(t *testing.T) {
+	service := NewLocalMemoryAPIDiscoveryService()
+	config.RegisterConfigListener(nil)
+	t.Cleanup(func() { config.RegisterConfigListener(nil) })
+
+	if err := service.InitAPIsFromConfig(config.APIConfig{Name: "pixiu"}); err != nil {
+		t.Fatalf("unexpected error for empty resources: %v", err)
+	}
+	if !service.ResourceAdd(config.Resource{
+		ID:      1,
+		Path:    "/users/:id",
+		Methods: []config.Method{{ID: 1, HTTPVerb: constant.Get}},
+	}) {
+		t.Fatal("expected ResourceAdd to succeed after empty InitAPIsFromConfig")
+	}
+}

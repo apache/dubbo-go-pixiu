@@ -173,11 +173,12 @@ func (l *LocalMemoryAPIDiscoveryService) MethodDelete(res config.Resource, metho
 
 // InitAPIsFromConfig inits the router from API config and to local cache
 func (l *LocalMemoryAPIDiscoveryService) InitAPIsFromConfig(apiConfig config.APIConfig) error {
+	// Register the listener even when starting with zero resources so later
+	// etcd route publications do not hit a nil listener.
+	config.RegisterConfigListener(l)
 	if len(apiConfig.Resources) == 0 {
 		return nil
 	}
-	// register config change listener
-	config.RegisterConfigListener(l)
 	return loadAPIFromResource("", apiConfig.Resources, nil, l)
 }
 

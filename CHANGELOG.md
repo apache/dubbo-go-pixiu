@@ -4,6 +4,16 @@
 
 ## Unreleased
 
+### Admin API
+
+* AdminRouteBinding now records immutable publish history and supports rollback
+  through new Admin API endpoints. Legacy Resource/Method deletes cannot remove
+  runtime records owned by a published AdminRouteBinding, and stale path updates
+  and rollbacks are rejected instead of overwriting concurrent edits.
+* Legacy Resource creation mirrors published and draft records atomically. The
+  legacy Method update API continues to accept an ID in its YAML body when the
+  optional `methodId` query parameter is omitted.
+
 ### xDS
 
 * Admin snapshot publication now preserves last-good state, reports listener
@@ -14,6 +24,23 @@
 
 ### Compatibility Notes
 
+* LLM proxy `responseHeaderTimeout` or `streamIdleTimeout` disables the legacy
+  `timeout` total-request deadline. Configuring only `responseHeaderTimeout`
+  leaves response-body reads without a filter timeout; configure
+  `streamIdleTimeout` to bound blocked reads. Without an explicit header timeout,
+  `streamIdleTimeout` uses a positive `timeout` for the header wait, falling back
+  to its own value only when `timeout` is unset. This effective header timeout
+  covers connection acquisition and request upload as well as waiting for
+  response headers; it is disarmed after headers arrive.
+* Across HTTP filters, timeouts while buffering upstream non-streaming response
+  bodies now return HTTP `504` instead of `500`. The failed body is closed and
+  its upstream status and headers are not forwarded.
+* With graceful shutdown enabled, the gateway now exits with code `1` if any
+  listener reports a shutdown error or the overall shutdown timeout expires,
+  including after SIGTERM. Successful shutdown still exits with code `0`;
+  previously shutdown errors and timeouts also exited with code `0`. See the
+  [shutdown deployment notes](docs/user/start.md#graceful-shutdown-and-exit-status)
+  before upgrading orchestration or alerting rules.
 * Listener construction is now fail-closed: an invalid network or HTTP filter
   prevents a static listener from starting and causes an xDS update to be
   NACKed. Previously, invalid filters could be silently omitted.

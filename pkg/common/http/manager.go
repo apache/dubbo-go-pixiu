@@ -20,8 +20,10 @@ package http
 import (
 	"context"
 	"encoding/json"
+	stderrs "errors"
 	"fmt"
 	"io"
+	"net"
 	stdHttp "net/http"
 	"runtime/debug"
 	"sync"
@@ -259,25 +261,32 @@ func (hcm *HttpConnectionManager) buildTargetResponse(c *pch.HttpContext) {
 
 	switch res := c.SourceResp.(type) {
 	case *stdHttp.Response:
-		// Merge header
-		remoteHeader := res.Header
-		for k := range remoteHeader {
-			c.AddHeader(k, remoteHeader.Get(k))
-		}
-		// status code
-		c.StatusCode(res.StatusCode)
-
-		if http.IsStreamableResponse(res) {
-			c.TargetResp = client.NewStreamResponse(res.Body, http.IsSSEStream(res))
-		} else {
+		if !http.IsStreamableResponse(res) {
 			body, err := io.ReadAll(res.Body)
+			_ = res.Body.Close()
 			if err != nil {
+				var timeoutErr net.Error
+				if stderrs.Is(err, context.DeadlineExceeded) || (stderrs.As(err, &timeoutErr) && timeoutErr.Timeout()) {
+					errResp := pch.GatewayTimeout.WithError(err)
+					c.SendLocalReply(errResp.Status, errResp.ToJSON())
+					return
+				}
 				panic(err)
 			}
-			// close body
-			_ = res.Body.Close()
 			c.TargetResp = client.NewUnaryResponse(body)
+		} else {
+			c.TargetResp = client.NewStreamResponse(res.Body, http.IsSSEStream(res))
 		}
+
+		// Merge headers after buffering unary responses, keeping every value of
+		// repeated headers such as Set-Cookie. A local timeout reply must not
+		// inherit the failed upstream response's status or headers.
+		for k, values := range res.Header {
+			for _, v := range values {
+				c.AddHeader(k, v)
+			}
+		}
+		c.StatusCode(res.StatusCode)
 	case []byte:
 		c.StatusCode(stdHttp.StatusOK)
 		if json.Valid(res) {

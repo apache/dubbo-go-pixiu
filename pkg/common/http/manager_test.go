@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -211,6 +212,80 @@ func TestHandleHTTPRequestRecoversPreparePanicAndReleasesFactory(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, response.Code)
 	assert.NoError(t, fm.Close())
 	assert.Equal(t, 1, factory.closes)
+}
+
+type failedResponseBody struct {
+	err    error
+	closed bool
+}
+
+func (b *failedResponseBody) Read([]byte) (int, error) { return 0, b.err }
+func (b *failedResponseBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+type responseTimeoutError struct{}
+
+func (responseTimeoutError) Error() string   { return "response read timed out" }
+func (responseTimeoutError) Timeout() bool   { return true }
+func (responseTimeoutError) Temporary() bool { return true }
+
+func TestBuildTargetResponseMapsUnaryReadTimeoutToGatewayTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "wrapped deadline", err: fmt.Errorf("stream idle timeout: %w", context.DeadlineExceeded)},
+		{name: "net timeout", err: responseTimeoutError{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writer := httptest.NewRecorder()
+			ctx := mock.GetMockHTTPContext(httptest.NewRequest(http.MethodGet, "/", nil))
+			ctx.Writer = writer
+			body := &failedResponseBody{err: tc.err}
+			ctx.SourceResp = &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"X-Upstream":                    {"must-not-leak"},
+					constant.HeaderKeyContextType:   {constant.HeaderValueApplicationJson},
+					constant.HeaderKeyContentLength: {"32"},
+				},
+				Body: body,
+			}
+
+			hcm := &HttpConnectionManager{}
+			hcm.buildTargetResponse(ctx)
+			hcm.writeResponse(ctx)
+
+			assert.Equal(t, http.StatusGatewayTimeout, writer.Code)
+			assert.True(t, ctx.LocalReply())
+			assert.True(t, body.closed, "close the failed upstream response body")
+			assert.Empty(t, writer.Header().Get("X-Upstream"), "do not expose headers from the failed upstream response")
+			assert.Equal(t, constant.HeaderValueApplicationJson, writer.Header().Get(constant.HeaderKeyContextType))
+			assert.Contains(t, writer.Body.String(), "Gateway timeout")
+		})
+	}
+}
+
+func TestBuildTargetResponseKeepsRepeatedHeaders(t *testing.T) {
+	response := httptest.NewRecorder()
+	ctx := mock.GetMockHTTPContext(httptest.NewRequest("GET", "/user/login", nil))
+	ctx.Writer = response
+	ctx.SourceResp = &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			constant.HeaderKeyContextType:   {constant.HeaderValueApplicationJson},
+			constant.HeaderKeyContentLength: {"2"},
+			"Set-Cookie":                    {"session=abc; Path=/", "csrf=xyz; Path=/"},
+		},
+		Body: io.NopCloser(strings.NewReader("{}")),
+	}
+
+	(&HttpConnectionManager{}).buildTargetResponse(ctx)
+
+	assert.Equal(t, []string{"session=abc; Path=/", "csrf=xyz; Path=/"}, response.Header().Values("Set-Cookie"))
+	assert.Equal(t, []string{constant.HeaderValueApplicationJson}, response.Header().Values(constant.HeaderKeyContextType))
 }
 
 // test SSE case
