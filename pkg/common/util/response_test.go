@@ -141,6 +141,18 @@ func TestNewDubboResponsePreservesNullMapValues(t *testing.T) {
 			humpWant: `{"null_value":null}`,
 		},
 		{
+			name:     "typed nil map and slice",
+			input:    map[any]any{"nilMap": map[any]any(nil), "nilSlice": []any(nil)},
+			want:     `{"nilMap":null,"nilSlice":null}`,
+			humpWant: `{"nil_map":null,"nil_slice":null}`,
+		},
+		{
+			name:     "empty map and slice",
+			input:    map[any]any{"emptyMap": map[any]any{}, "emptySlice": []any{}},
+			want:     `{"emptyMap":{},"emptySlice":[]}`,
+			humpWant: `{"empty_map":{},"empty_slice":[]}`,
+		},
+		{
 			name:     "non-string key and class metadata",
 			input:    map[any]any{1: nil, "class": nil},
 			want:     `{"1":null}`,
