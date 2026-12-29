@@ -57,6 +57,40 @@ func TestGetAPI(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+func TestChangeAPI(t *testing.T) {
+	method := func(url string) config.Method {
+		m := config.Method{HTTPVerb: constant.Get, Enable: true}
+		m.URL = url
+		return m
+	}
+	oldMethod, newMethod := method("old:8080"), method("new:8080")
+	oldResource := config.Resource{Path: "/user/list", Methods: []config.Method{oldMethod}}
+	newResource := config.Resource{Path: "/user/list", Methods: []config.Method{newMethod}}
+
+	tests := map[string]func(l *LocalMemoryAPIDiscoveryService) bool{
+		"method changed": func(l *LocalMemoryAPIDiscoveryService) bool {
+			return l.MethodChange(oldResource, newMethod, oldMethod)
+		},
+		"resource changed": func(l *LocalMemoryAPIDiscoveryService) bool {
+			return l.ResourceChange(newResource, oldResource)
+		},
+		"resource deleted and added": func(l *LocalMemoryAPIDiscoveryService) bool {
+			return l.ResourceDelete(oldResource) && l.ResourceAdd(newResource)
+		},
+	}
+	for name, change := range tests {
+		t.Run(name, func(t *testing.T) {
+			l := NewLocalMemoryAPIDiscoveryService()
+			assert.True(t, l.ResourceAdd(oldResource))
+			assert.True(t, change(l))
+
+			api, err := l.MatchAPI("/user/list", constant.Get)
+			assert.NoError(t, err)
+			assert.Equal(t, "new:8080", api.URL)
+		})
+	}
+}
+
 func TestLoadAPI(t *testing.T) {
 	apiDisSrv := NewLocalMemoryAPIDiscoveryService()
 	apiC, err := config.LoadAPIConfigFromFile("../../../../config/mock/api_config.yml")

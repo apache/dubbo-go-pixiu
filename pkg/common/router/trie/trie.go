@@ -334,10 +334,12 @@ func (node *Node) Get(keys []string) (*Node, []string, bool, error) {
 		} else if stringutil.IsMatchAll(key) {
 			return node.MatchAllNode, nil, true, nil
 		} else {
-			if node.children == nil {
+			// without endOfPath the node was removed, or only leads to longer paths
+			child := node.children[key]
+			if child == nil || !child.endOfPath {
 				return nil, nil, false, nil
 			}
-			return node.children[key], nil, true, nil
+			return child, nil, true, nil
 		}
 	} else {
 
