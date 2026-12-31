@@ -18,20 +18,17 @@
 package schema
 
 import (
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"strings"
 )
 
 import (
-	"google.golang.org/protobuf/types/known/structpb"
-
 	"gopkg.in/yaml.v3"
 )
 
 import (
+	"github.com/apache/dubbo-go-pixiu/pkg/common/constant"
 	"github.com/apache/dubbo-go-pixiu/pkg/common/copyutil"
 	legacyconfig "github.com/apache/dubbo-go-pixiu/pkg/config"
 )
@@ -106,22 +103,8 @@ func adminListenerSchema() ObjectSchema {
 			"httpFilters": {
 				Type:    FieldTypeArray,
 				Default: []any{},
-				Items: &FieldSchema{
-					Type: FieldTypeObject,
-					Properties: map[string]*FieldSchema{
-						"name": {
-							Type:     FieldTypeString,
-							Required: true,
-							UI:       UIHints{Component: "text", Order: 10, Placeholder: "dgp.filter.http.httpproxy"},
-						},
-						"config": {
-							Type:         FieldTypeObject,
-							AllowUnknown: true,
-							UI:           UIHints{Component: "yaml", Order: 20, Advanced: true},
-						},
-					},
-				},
-				UI: UIHints{Group: "httpFilters", Order: 30},
+				Items:   adminHTTPFilterItemSchema(constant.HTTPProxyFilter),
+				UI:      UIHints{Group: "httpFilters", Order: 30},
 			},
 		},
 	}
@@ -129,25 +112,11 @@ func adminListenerSchema() ObjectSchema {
 
 func validateAdminListener(object AdminObject) []ValidationIssue {
 	var issues []ValidationIssue
-	issues = append(issues, validateAdminListenerName(object.Metadata.Name)...)
+	issues = append(issues, validateAdminObjectName(object.Metadata.Name, "listener")...)
 	issues = append(issues, validateAdminListenerAddress(object.Spec["address"])...)
 	issues = append(issues, validateAdminListenerRoutes(object.Spec["routes"])...)
-	issues = append(issues, validateAdminListenerHTTPFilters(object.Spec["httpFilters"])...)
+	issues = append(issues, validateAdminHTTPFilters(object.Spec["httpFilters"], false)...)
 	return issues
-}
-
-func validateAdminListenerName(name string) []ValidationIssue {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
-		return nil // validateEnvelope already reports missing metadata.name.
-	}
-	if strings.Contains(name, "/") {
-		return []ValidationIssue{issue("metadata.name", "invalid", "listener name must not contain '/'")}
-	}
-	if trimmed != name {
-		return []ValidationIssue{issue("metadata.name", "invalid", "listener name must not have leading or trailing whitespace")}
-	}
-	return nil
 }
 
 func validateAdminListenerAddress(raw any) []ValidationIssue {
@@ -255,49 +224,6 @@ func validateAdminListenerRoutes(raw any) []ValidationIssue {
 	return issues
 }
 
-func validateAdminListenerHTTPFilters(raw any) []ValidationIssue {
-	filters, ok := raw.([]any)
-	if !ok {
-		return nil
-	}
-	var issues []ValidationIssue
-	for index, item := range filters {
-		issues = append(issues, validateAdminListenerHTTPFilter(index, item)...)
-	}
-	return issues
-}
-
-func validateAdminListenerHTTPFilter(index int, item any) []ValidationIssue {
-	filterItem, ok := item.(map[string]any)
-	if !ok {
-		return nil
-	}
-	var issues []ValidationIssue
-	if name, ok := filterItem["name"].(string); ok {
-		trimmed := strings.TrimSpace(name)
-		path := fmt.Sprintf("spec.httpFilters[%d].name", index)
-		switch {
-		case trimmed == "":
-			issues = append(issues, issue(path, "required", "filter name is required"))
-		case trimmed != name:
-			issues = append(issues, issue(path, "invalid", "filter name must not have leading or trailing whitespace"))
-		}
-	}
-	cfg, exists := filterItem["config"]
-	if !exists || cfg == nil {
-		return issues
-	}
-	cfgMap, ok := cfg.(map[string]any)
-	if !ok {
-		return issues // schema type validation already reports non-object configs.
-	}
-	if _, err := structpb.NewStruct(cfgMap); err != nil {
-		path := fmt.Sprintf("spec.httpFilters[%d].config", index)
-		issues = append(issues, issue(path, "invalid", fmt.Sprintf("filter config is not xDS struct compatible: %v", err)))
-	}
-	return issues
-}
-
 // AdminListenerFromLegacy converts the legacy runtime Listener representation
 // into the schema-backed AdminObject shape. Invalid legacy values remain
 // representable as drafts; compilation validates them.
@@ -328,13 +254,7 @@ func AdminListenerFromLegacy(listener legacyconfig.Listener) AdminObject {
 
 	httpFilters := make([]any, 0, len(listener.HTTPFilters))
 	for _, filter := range listener.HTTPFilters {
-		filterMap := map[string]any{
-			"name": filter.Name,
-		}
-		if filter.Config != nil {
-			filterMap["config"] = copyutil.CloneJSONLike(filter.Config)
-		}
-		httpFilters = append(httpFilters, filterMap)
+		httpFilters = append(httpFilters, httpFilterToSpecMap(filter.Name, filter.Config))
 	}
 
 	return AdminObject{
@@ -352,18 +272,9 @@ func AdminListenerFromLegacy(listener legacyconfig.Listener) AdminObject {
 // document into AdminListener form data. Unknown fields fail instead of being
 // silently dropped.
 func decodeLegacyListenerYAML(data []byte) (AdminObject, error) {
-	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
-	decoder.KnownFields(true)
-	var listener legacyconfig.Listener
-	if err := decoder.Decode(&listener); err != nil {
-		return AdminObject{}, fmt.Errorf("decode legacy Listener YAML: %w", err)
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			return AdminObject{}, errors.New("legacy Listener YAML must contain one document")
-		}
-		return AdminObject{}, fmt.Errorf("decode legacy Listener YAML: %w", err)
+	listener, err := decodeSingleDocumentYAML[legacyconfig.Listener](data, "legacy Listener YAML")
+	if err != nil {
+		return AdminObject{}, err
 	}
 	return AdminListenerFromLegacy(listener), nil
 }
@@ -376,15 +287,9 @@ type CompiledListener struct {
 }
 
 func CompileAdminListener(registry *Registry, object AdminObject) (CompiledListener, error) {
-	if registry == nil {
-		return CompiledListener{}, errors.New("admin object schema registry is nil")
-	}
-	normalized, err := registry.Normalize(object)
+	normalized, err := normalizeAdminObject(registry, object, KindAdminListener)
 	if err != nil {
 		return CompiledListener{}, err
-	}
-	if normalized.Kind != KindAdminListener {
-		return CompiledListener{}, fmt.Errorf("cannot compile kind %q", normalized.Kind)
 	}
 
 	listener := buildRuntimeListener(normalized)
