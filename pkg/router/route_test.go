@@ -83,6 +83,33 @@ func TestPut(t *testing.T) {
 	assert.Nil(t, err)
 }
 
+func TestPutOrUpdateAPIAfterLastInstanceLeft(t *testing.T) {
+	rt := NewRoute()
+	first := API{URLPattern: "/user/get", Method: getMockMethod(constant.Get)}
+	first.URL = "10.0.0.1:20880"
+	second := first
+	second.URL = "10.0.0.2:20880"
+
+	assert.NoError(t, rt.PutOrUpdateAPI(first))
+	rt.RemoveAPI(first)
+	_, ok := rt.MatchAPI("/user/get", constant.Get)
+	assert.False(t, ok)
+
+	assert.NoError(t, rt.PutOrUpdateAPI(second))
+	api, ok := rt.MatchAPI("/user/get", constant.Get)
+	if assert.True(t, ok) {
+		assert.Equal(t, "10.0.0.2:20880", api.URL)
+	}
+}
+
+func TestPutOrUpdateAPIForParentOfExistingPath(t *testing.T) {
+	rt := NewRoute()
+	assert.NoError(t, rt.PutOrUpdateAPI(API{URLPattern: "/user/get", Method: getMockMethod(constant.Get)}))
+	assert.NoError(t, rt.PutOrUpdateAPI(API{URLPattern: "/user", Method: getMockMethod(constant.Get)}))
+	_, ok := rt.MatchAPI("/user", constant.Get)
+	assert.True(t, ok)
+}
+
 func TestMatchMethod(t *testing.T) {
 	rt := &Route{
 		tree: trie.NewTrie(),

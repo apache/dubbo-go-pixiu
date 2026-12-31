@@ -312,3 +312,44 @@ func TestTrieSoftDelete(t *testing.T) {
 	assert.False(t, ok)
 	assert.Nil(t, node)
 }
+
+func TestTrieRemovedPathIsGone(t *testing.T) {
+	for _, path := range []string{"GET/a/b", "GET/a/:id", "GET/a/*", "GET/a/**"} {
+		t.Run(path, func(t *testing.T) {
+			trie := NewTrie()
+			ok, err := trie.Put(path, "old")
+			assert.NoError(t, err)
+			assert.True(t, ok)
+
+			_, err = trie.Remove(path)
+			assert.NoError(t, err)
+
+			exists, err := trie.Contains(path)
+			assert.NoError(t, err)
+			assert.False(t, exists)
+			_, _, ok, err = trie.Get(path)
+			assert.NoError(t, err)
+			assert.False(t, ok)
+			_, _, ok = trie.Match("GET/a/b")
+			assert.False(t, ok)
+
+			ok, err = trie.Put(path, "new")
+			assert.NoError(t, err)
+			assert.True(t, ok)
+			node, _, ok := trie.Match("GET/a/b")
+			if assert.True(t, ok) {
+				assert.Equal(t, "new", node.GetBizInfo())
+			}
+		})
+	}
+}
+
+func TestTrieParentOfLongerPathIsNotAPath(t *testing.T) {
+	trie := NewTrie()
+	_, err := trie.Put("GET/a/b", "child")
+	assert.NoError(t, err)
+
+	exists, err := trie.Contains("GET/a")
+	assert.NoError(t, err)
+	assert.False(t, exists)
+}
