@@ -308,7 +308,7 @@ func (node *Node) matchAllChild(key string) *Node {
 }
 
 func matchesPredicate(candidate *Node, predicate func(*Node) bool) bool {
-	if candidate == nil {
+	if candidate == nil || !candidate.endOfPath {
 		return false
 	}
 	return predicate == nil || predicate(candidate)
@@ -332,6 +332,9 @@ func (node *Node) Get(keys []string) (*Node, []string, bool, error) {
 			}
 			return node.PathVariableNode, []string{stringutil.VariableName(key)}, true, nil
 		} else if stringutil.IsMatchAll(key) {
+			if node.MatchAllNode == nil || !node.MatchAllNode.endOfPath {
+				return nil, nil, false, nil
+			}
 			return node.MatchAllNode, nil, true, nil
 		} else {
 			// without endOfPath the node was removed, or only leads to longer paths
@@ -436,7 +439,7 @@ func (node *Node) putMatchAllNode(matchStr string, isReal bool, bizInfo any) boo
 	if isReal {
 		selfNode.bizInfo = bizInfo
 	}
-	selfNode.endOfPath = selfNode.endOfPath || old.endOfPath
+	selfNode.endOfPath = isReal || old.endOfPath
 	node.MatchAllNode = selfNode
 	return true
 }

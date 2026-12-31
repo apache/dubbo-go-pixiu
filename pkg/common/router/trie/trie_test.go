@@ -314,7 +314,7 @@ func TestTrieSoftDelete(t *testing.T) {
 }
 
 func TestTrieRemovedPathIsGone(t *testing.T) {
-	for _, path := range []string{"GET/a/b", "GET/a/:id", "GET/a/*"} {
+	for _, path := range []string{"GET/a/b", "GET/a/:id", "GET/a/*", "GET/a/**"} {
 		t.Run(path, func(t *testing.T) {
 			trie := NewTrie()
 			ok, err := trie.Put(path, "old")
