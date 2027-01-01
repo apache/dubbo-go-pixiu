@@ -18,6 +18,7 @@
 package nacos
 
 import (
+	"strings"
 	"sync"
 	"testing"
 )
@@ -284,4 +285,53 @@ func TestUnsubscribeClosesClient(t *testing.T) {
 	assert.Equal(t, 1, client.closeCalls(),
 		"Unsubscribe must close the naming client to release the v2 gRPC connection")
 	assert.Contains(t, client.unsubscribed, "service-A", "Unsubscribe must unsubscribe configured services first")
+}
+
+func TestNacosServiceDiscovery_Register(t *testing.T) {
+	n := &nacosServiceDiscovery{}
+
+	err := n.Register()
+
+	if err == nil {
+		t.Error("Register should return an error")
+	}
+	if !strings.Contains(err.Error(), "Register not implemented") {
+		t.Errorf("Register error should contain 'Register not implemented', got %s", err.Error())
+	}
+}
+
+func TestNacosServiceDiscovery_UnRegister(t *testing.T) {
+	n := &nacosServiceDiscovery{}
+
+	err := n.UnRegister()
+
+	if err == nil {
+		t.Error("UnRegister should return an error")
+	}
+	if !strings.Contains(err.Error(), "UnRegister not implemented") {
+		t.Errorf("UnRegister error should contain 'UnRegister not implemented', got %s", err.Error())
+	}
+}
+
+func TestNacosServiceDiscovery_Get(t *testing.T) {
+	n := &nacosServiceDiscovery{}
+
+	result := n.Get("test-service")
+
+	if result != nil {
+		t.Errorf("Get should return nil, got %v", result)
+	}
+}
+
+func TestNacosServiceDiscovery_StartPeriodicalRefresh(t *testing.T) {
+	n := &nacosServiceDiscovery{}
+
+	err := n.StartPeriodicalRefresh()
+
+	if err == nil {
+		t.Error("StartPeriodicalRefresh should return an error")
+	}
+	if !strings.Contains(err.Error(), "StartPeriodicalRefresh not implemented") {
+		t.Errorf("StartPeriodicalRefresh error should contain 'StartPeriodicalRefresh not implemented', got %s", err.Error())
+	}
 }
