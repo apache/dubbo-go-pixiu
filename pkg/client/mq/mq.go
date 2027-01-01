@@ -36,9 +36,8 @@ import (
 )
 
 var (
-	mqClient          *Client
-	once              sync.Once
-	consumerFacadeMap sync.Map
+	mqClient *Client
+	once     sync.Once
 )
 
 func NewSingletonMQClient(config Config) *Client {
@@ -56,7 +55,6 @@ func NewSingletonMQClient(config Config) *Client {
 
 func NewMQClient(config Config) (*Client, error) {
 	var c *Client
-	ctx := context.Background()
 	switch config.MqType {
 	case constant.MQTypeKafka:
 		config.KafkaProducerConfig.Timeout = config.Timeout
@@ -64,10 +62,14 @@ func NewMQClient(config Config) (*Client, error) {
 		if err != nil {
 			return nil, err
 		}
+		ctx, cancel := context.WithCancel(context.Background())
 		c = &Client{
-			ctx:                 ctx,
-			producerFacade:      pf,
-			kafkaConsumerConfig: config.KafkaConsumerConfig,
+			ctx:                   ctx,
+			cancel:                cancel,
+			consumers:             &consumerFacades{byGroup: make(map[string]ConsumerFacade)},
+			consumerFacadeFactory: NewKafkaConsumerFacade,
+			producerFacade:        pf,
+			kafkaConsumerConfig:   config.KafkaConsumerConfig,
 		}
 	case constant.MQTypeRocketMQ:
 		return nil, perrors.New("rocketmq not support")
@@ -76,10 +78,18 @@ func NewMQClient(config Config) (*Client, error) {
 	return c, nil
 }
 
+type consumerFacades struct {
+	mu      sync.Mutex
+	byGroup map[string]ConsumerFacade
+}
+
 type Client struct {
-	ctx                 context.Context
-	producerFacade      ProducerFacade
-	kafkaConsumerConfig KafkaConsumerConfig
+	cancel                context.CancelFunc
+	consumers             *consumerFacades
+	ctx                   context.Context
+	producerFacade        ProducerFacade
+	consumerFacadeFactory func(KafkaConsumerConfig, string) (*KafkaConsumerFacade, error)
+	kafkaConsumerConfig   KafkaConsumerConfig
 }
 
 func (c Client) Apply() error {
@@ -87,6 +97,20 @@ func (c Client) Apply() error {
 }
 
 func (c Client) Close() error {
+	if c.cancel == nil {
+		return nil
+	}
+	c.cancel()
+	c.consumers.mu.Lock()
+	facades := make([]ConsumerFacade, 0, len(c.consumers.byGroup))
+	for group, facade := range c.consumers.byGroup {
+		facades = append(facades, facade)
+		delete(c.consumers.byGroup, group)
+	}
+	c.consumers.mu.Unlock()
+	for _, facade := range facades {
+		facade.Stop()
+	}
 	return nil
 }
 
@@ -118,40 +142,66 @@ func (c Client) Call(req *client.Request) (res any, err error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := consumerFacadeMap.Load(cReq.ConsumerGroup); !ok {
-			facade, err := NewKafkaConsumerFacade(c.kafkaConsumerConfig, cReq.ConsumerGroup)
-			if err != nil {
-				return nil, err
-			}
-			consumerFacadeMap.Store(cReq.ConsumerGroup, facade)
-			if f, ok := consumerFacadeMap.Load(cReq.ConsumerGroup); ok {
-				cf := f.(ConsumerFacade)
-				ctx, cancel := context.WithTimeout(c.ctx, req.Timeout)
-				defer cancel()
-				err = cf.Subscribe(ctx, WithTopics(cReq.TopicList), WithConsumeUrl(cReq.ConsumeUrl), WithCheckUrl(cReq.CheckUrl), WithConsumerGroup(cReq.ConsumerGroup))
-				if err != nil {
-					facade.Stop()
-					consumerFacadeMap.Delete(cReq.ConsumerGroup)
-					return nil, err
-				}
-			}
-		}
+		return nil, c.subscribe(cReq)
 	case MQActionUnSubscribe:
 		var cReq MQUnSubscribeRequest
 		err = json.Unmarshal(body, &cReq)
 		if err != nil {
 			return nil, err
 		}
-		if facade, ok := consumerFacadeMap.Load(cReq.ConsumerGroup); ok {
-			facade.(ConsumerFacade).Stop()
-			consumerFacadeMap.Delete(cReq.ConsumerGroup)
-			return nil, err
+		c.consumers.mu.Lock()
+		facade := c.consumers.byGroup[cReq.ConsumerGroup]
+		delete(c.consumers.byGroup, cReq.ConsumerGroup)
+		c.consumers.mu.Unlock()
+		if facade != nil {
+			facade.Stop()
 		}
 	default:
 		return nil, perrors.New("failed to get mq action")
 	}
 
 	return nil, nil
+}
+
+func (c Client) subscribe(req MQSubscribeRequest) error {
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	c.consumers.mu.Lock()
+	if c.consumers.byGroup[req.ConsumerGroup] != nil {
+		c.consumers.mu.Unlock()
+		return nil
+	}
+	c.consumers.mu.Unlock()
+
+	factory := c.consumerFacadeFactory
+	if factory == nil {
+		factory = NewKafkaConsumerFacade
+	}
+	facade, err := factory(c.kafkaConsumerConfig, req.ConsumerGroup)
+	if err != nil {
+		return err
+	}
+	// Each subscription outlives its HTTP registration and is owned by this client.
+	if err := facade.Subscribe(c.ctx, WithTopics(req.TopicList), WithConsumeUrl(req.ConsumeUrl), WithCheckUrl(req.CheckUrl), WithConsumerGroup(req.ConsumerGroup)); err != nil {
+		facade.Stop()
+		return err
+	}
+
+	c.consumers.mu.Lock()
+	if err := c.ctx.Err(); err != nil {
+		c.consumers.mu.Unlock()
+		facade.Stop()
+		return err
+	}
+	if c.consumers.byGroup[req.ConsumerGroup] != nil {
+		c.consumers.mu.Unlock()
+		facade.Stop()
+		return nil
+	}
+	c.consumers.byGroup[req.ConsumerGroup] = facade
+	c.consumers.mu.Unlock()
+	return nil
 }
 
 func (c Client) MapParams(req *client.Request) (reqData any, err error) {
