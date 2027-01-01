@@ -88,22 +88,31 @@ func mapIItoMapSI(in any) any {
 	outMap := make(map[string]any, len(inMap))
 
 	for k, v := range inMap {
-		if v == nil {
-			continue
-		}
 		s := fmt.Sprint(k)
 		if s == "class" {
 			// ignore the "class" field
 			continue
 		}
-		vt := reflect.TypeOf(v)
-		switch vt.Kind() {
+		if v == nil {
+			outMap[s] = nil
+			continue
+		}
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Map, reflect.Slice, reflect.Ptr, reflect.Interface:
+			// Typed nil values are also null, matching map[string]any.
+			if rv.IsNil() {
+				outMap[s] = nil
+				continue
+			}
+		}
+		switch rv.Kind() {
 		case reflect.Map:
 			if _, ok := v.(map[any]any); ok {
 				v = mapIItoMapSI(v)
 			}
 		case reflect.Slice:
-			vl := reflect.ValueOf(v)
+			vl := rv
 			os := make([]any, 0, vl.Len())
 			for i := 0; i < vl.Len(); i++ {
 				if vl.Index(i).CanInterface() {
