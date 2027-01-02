@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -201,6 +202,53 @@ func TestBuildOutboundParameterTypesPriority(t *testing.T) {
 		assert.Equal(t, []string{cst.JavaLangStringClassName}, outbound.ParamTypes)
 		assert.Equal(t, []any{"alice"}, outbound.Arguments)
 	})
+}
+
+func TestBuildOutboundDeclaredIntegers(t *testing.T) {
+	const large, max = int64(9007199254740993), int64(9223372036854775807)
+	values := config.MappingParam{Name: "requestBody.values", MapTo: "opt.values"}
+	id := config.MappingParam{Name: "requestBody.id", MapTo: "0", MapType: "double"}
+	ids := config.MappingParam{Name: "requestBody.ids", MapTo: "0", MapType: "java.lang.Long[]"}
+	unknown := config.MappingParam{Name: "requestBody.id", MapTo: "0", MapType: "unknown"}
+	for _, tc := range []struct {
+		mapping config.MappingParam
+		types   []string
+		body    string
+		want    any
+		wantErr string
+	}{
+		{values, []string{"long"}, `{"values":[9007199254740993]}`, large, ""},
+		{values, []string{"long"}, `{"values":[9223372036854775807]}`, max, ""},
+		{values, []string{"long"}, `{"values":["9223372036854775807"]}`, max, ""},
+		{values, []string{"long[]"}, `{"values":[[9007199254740993,-9223372036854775808]]}`, []any{large, -max - 1}, ""},
+		{id, []string{"long"}, `{"id":9007199254740993}`, large, ""},
+		{ids, nil, `{"ids":[9007199254740993,"9223372036854775807"]}`, []any{large, max}, ""},
+		{values, []string{"long"}, `{"values":[1.5]}`, nil, "values[0]"},
+		{values, []string{"long"}, `{"values":[9223372036854775808]}`, nil, "values[0]"},
+		{values, []string{"long[]"}, `{"values":[[1,9223372036854775808]]}`, nil, "values[0][1]"},
+		{id, []string{"long"}, `{"id":1.5}`, nil, "id:"},
+		{ids, nil, `{"ids":[-9223372036854775809]}`, nil, "ids[0]"},
+		{unknown, nil, `{"id":1}`, nil, "Invalid parameter type"},
+		{values, []string{"java.lang.Integer"}, `{"values":[2147483648]}`, nil, "values[0]"},
+		{values, []string{"short"}, `{"values":["-32769"]}`, nil, "values[0]"},
+		{values, []string{"byte"}, `{"values":[128]}`, nil, "values[0]"},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			api := newTestAPI(config.IntegrationRequest{
+				DubboBackendConfig: config.DubboBackendConfig{ParameterTypes: tc.types},
+				MappingParams:      []config.MappingParam{tc.mapping},
+			}, "")
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(tc.body))
+			out, err := (&DubboHandler{}).BuildOutbound(req, api)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Nil(t, out)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []any{tc.want}, out.Arguments)
+		})
+	}
 }
 
 func TestBuildOutboundRejectsMixedPositionalAndOptValues(t *testing.T) {
@@ -835,21 +883,25 @@ func TestReadRequestBody(t *testing.T) {
 		return req
 	}
 
-	t.Run("JSON text mode keeps integers exact", func(t *testing.T) {
-		decoded, err := handler.readRequestBody(newRequest(t, `{"id":9007199254740993}`), cst.GenericModeProtobufJSON)
+	t.Run("keeps integers exact until mapping", func(t *testing.T) {
+		decoded, err := handler.readRequestBody(newRequest(t, `{"id":9007199254740993}`))
 		require.NoError(t, err)
 		assert.Equal(t, json.Number("9007199254740993"), decoded["id"])
 	})
 
-	t.Run("map mode decodes numbers as float64", func(t *testing.T) {
-		decoded, err := handler.readRequestBody(newRequest(t, `{"id":1}`), cst.GenericModeMap)
+	t.Run("untyped map numbers retain float64 inference", func(t *testing.T) {
+		api := newTestAPI(config.IntegrationRequest{MappingParams: []config.MappingParam{
+			{Name: "requestBody.values", MapTo: "opt.values"},
+		}}, "")
+		out, err := handler.BuildOutbound(newRequest(t, `{"values":[1,{"ids":[2]}]}`), api)
 		require.NoError(t, err)
-		assert.IsType(t, float64(0), decoded["id"])
+		assert.Equal(t, []any{1.0, map[string]any{"ids": []any{2.0}}}, out.Arguments)
+		assert.Equal(t, []string{cst.JavaLangDoubleClassName, cst.JavaLangObjectClassName}, out.ParamTypes)
 	})
 
 	t.Run("body stays readable", func(t *testing.T) {
 		req := newRequest(t, `{"name":"test"}`)
-		_, err := handler.readRequestBody(req, cst.GenericModeMap)
+		_, err := handler.readRequestBody(req)
 		require.NoError(t, err)
 
 		raw, err := io.ReadAll(req.Body)
@@ -858,19 +910,19 @@ func TestReadRequestBody(t *testing.T) {
 	})
 
 	t.Run("empty body decodes to an empty object", func(t *testing.T) {
-		decoded, err := handler.readRequestBody(newRequest(t, " "), cst.GenericModeProtobufJSON)
+		decoded, err := handler.readRequestBody(newRequest(t, " "))
 		require.NoError(t, err)
 		assert.Empty(t, decoded)
 	})
 
 	t.Run("a second document is rejected", func(t *testing.T) {
-		_, err := handler.readRequestBody(newRequest(t, `{"a":1} {"b":2}`), cst.GenericModeProtobufJSON)
+		_, err := handler.readRequestBody(newRequest(t, `{"a":1} {"b":2}`))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "single JSON object")
 	})
 
 	t.Run("trailing content is rejected", func(t *testing.T) {
-		_, err := handler.readRequestBody(newRequest(t, `{"a":1} x`), cst.GenericModeProtobufJSON)
+		_, err := handler.readRequestBody(newRequest(t, `{"a":1} x`))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid character")
 	})

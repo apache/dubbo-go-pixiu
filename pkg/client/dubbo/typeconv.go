@@ -20,6 +20,7 @@ package dubbo
 import (
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -45,6 +46,21 @@ var javaWrapperTypeAliases = map[string]string{
 	cst.JavaLangShortClassName:   cst.JavaPrimitiveShort,
 }
 
+// Java widths are fixed even when the corresponding Go type is platform-sized.
+var javaIntegerBits = map[string]int{
+	cst.JavaPrimitiveByte:  8,
+	cst.JavaPrimitiveShort: 16,
+	cst.JavaPrimitiveInt:   32,
+	cst.JavaPrimitiveLong:  64,
+}
+
+// IsSupportedMapType checks positional mapType without converting the value.
+func IsSupportedMapType(jType string) bool {
+	element := strings.TrimSuffix(strings.TrimSpace(jType), "[]")
+	_, ok := cst.JTypeMapper[normalizeJavaTypeName(element)]
+	return ok
+}
+
 // MapTypes converts a declared java type into a Go value using the dubbo mapper.
 func MapTypes(jType string, originVal any) (any, error) {
 	normalized := normalizeJavaTypeName(jType)
@@ -55,19 +71,16 @@ func MapTypes(jType string, originVal any) (any, error) {
 	if !ok {
 		return nil, errors.Errorf("Invalid parameter type: %s", normalized)
 	}
+	if bits := javaIntegerBits[normalized]; bits != 0 {
+		n, err := strconv.ParseInt(cast.ToString(originVal), 10, bits)
+		if err != nil {
+			return nil, errors.Wrapf(err, "invalid %s", normalized)
+		}
+		return reflect.ValueOf(n).Convert(targetType).Interface(), nil
+	}
 	switch targetType {
 	case reflect.TypeOf(""):
 		return cast.ToStringE(originVal)
-	case reflect.TypeOf(int(0)):
-		return cast.ToIntE(originVal)
-	case reflect.TypeOf(int8(0)):
-		return cast.ToInt8E(originVal)
-	case reflect.TypeOf(int16(16)):
-		return cast.ToInt16E(originVal)
-	case reflect.TypeOf(int32(0)):
-		return cast.ToInt32E(originVal)
-	case reflect.TypeOf(int64(0)):
-		return cast.ToInt64E(originVal)
 	case reflect.TypeOf(float32(0)):
 		return cast.ToFloat32E(originVal)
 	case reflect.TypeOf(float64(0)):
@@ -83,44 +96,35 @@ func MapTypes(jType string, originVal any) (any, error) {
 
 // CoerceDirectInvokeValue coerces direct invoke values according to parameter types.
 func CoerceDirectInvokeValue(parameterType string, value any) (any, error) {
-	trimmed := strings.TrimSpace(parameterType)
-	if trimmed == "" {
+	return CoerceArgument("value", parameterType, value)
+}
+
+// CoerceArgument reports conversion errors at the mapped field or array element.
+func CoerceArgument(field, parameterType string, value any) (any, error) {
+	element, array := strings.CutSuffix(strings.TrimSpace(parameterType), "[]")
+	element = normalizeJavaTypeName(element)
+	if _, ok := cst.JTypeMapper[element]; !ok {
 		return value, nil
 	}
 
-	if strings.HasSuffix(trimmed, "[]") {
-		elementType := normalizeJavaTypeName(strings.TrimSuffix(trimmed, "[]"))
-		if _, ok := cst.JTypeMapper[elementType]; !ok {
+	// Legacy mappings may declare just the element type for a collection.
+	items, ok := value.([]any)
+	if !ok {
+		if array {
+			if javaIntegerBits[element] != 0 {
+				return nil, errors.Errorf("%s: expected %s", field, parameterType)
+			}
 			return value, nil
 		}
-
-		items, ok := value.([]any)
-		if !ok {
-			return value, nil
-		}
-		return coerceScalarSlice(elementType, items)
+		mapped, err := MapTypes(element, value)
+		return mapped, errors.Wrap(err, field)
 	}
 
-	if _, ok := cst.JTypeMapper[normalizeJavaTypeName(trimmed)]; ok {
-		// The legacy generic HTTP contract uses the element type for a
-		// collection argument, for example types="string" with
-		// values=[["003", "002"]]. Preserve that contract while still
-		// coercing each scalar element to the declared type.
-		if items, ok := value.([]any); ok {
-			return coerceScalarSlice(trimmed, items)
-		}
-		return MapTypes(trimmed, value)
-	}
-
-	return value, nil
-}
-
-func coerceScalarSlice(parameterType string, items []any) ([]any, error) {
 	result := make([]any, len(items))
 	for i, item := range items {
-		mapped, err := MapTypes(parameterType, item)
+		mapped, err := MapTypes(element, item)
 		if err != nil {
-			return nil, err
+			return nil, errors.Wrapf(err, "%s[%d]", field, i)
 		}
 		result[i] = mapped
 	}
