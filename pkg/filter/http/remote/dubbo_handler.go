@@ -20,6 +20,7 @@ package remote
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -53,8 +54,10 @@ type outboundBuildState struct {
 	serialization string
 	generic       string
 	arguments     []any
+	fields        []string
 	paramTypes    []string
 	optValues     []any
+	optField      string
 	optTypes      []string
 	hasPositional bool
 	body          map[string]any
@@ -101,8 +104,7 @@ func (h *DubboHandler) newState(req *http.Request, api router.API) (*outboundBui
 		return nil, err
 	}
 
-	// The mode decides how numbers are decoded, so it is resolved before the body.
-	body, err := h.readRequestBody(req, generic)
+	body, err := h.readRequestBody(req)
 	if err != nil {
 		return nil, err
 	}
@@ -120,10 +122,8 @@ func (h *DubboHandler) newState(req *http.Request, api router.API) (*outboundBui
 }
 
 // readRequestBody decodes the request body and puts it back because this handler
-// only inspects it while building outbound arguments. JSON text modes keep
-// numbers as json.Number so that re-encoding the argument text stays exact for
-// integers above the float64 range.
-func (h *DubboHandler) readRequestBody(req *http.Request, generic string) (map[string]any, error) {
+// only inspects it. Keep numbers exact until the argument types are known.
+func (h *DubboHandler) readRequestBody(req *http.Request) (map[string]any, error) {
 	body := map[string]any{}
 	if req == nil || req.Body == nil {
 		return body, nil
@@ -139,9 +139,7 @@ func (h *DubboHandler) readRequestBody(req *http.Request, generic string) (map[s
 	}
 
 	decoder := json.NewDecoder(bytes.NewReader(rawBody))
-	if clientdubbo.IsJSONTextGenericMode(generic) {
-		decoder.UseNumber()
-	}
+	decoder.UseNumber()
 	if err := decoder.Decode(&body); err != nil {
 		return nil, err
 	}
@@ -172,7 +170,7 @@ func (h *DubboHandler) applyMapping(state *outboundBuildState, req *http.Request
 
 	// opt.* rewrites invoke metadata; numeric MapTo fills positional arguments.
 	if strings.HasPrefix(mp.MapTo, "opt.") {
-		return h.applyOptMapping(state, mp.MapTo, value, mp.MapType)
+		return h.applyOptMapping(state, mp, value)
 	}
 
 	pos, err := strconv.Atoi(strings.TrimSpace(mp.MapTo))
@@ -180,24 +178,19 @@ func (h *DubboHandler) applyMapping(state *outboundBuildState, req *http.Request
 		return errors.Errorf("Parameter mapping %v incorrect", mp)
 	}
 
-	// JSON text modes carry the request message as text, so a positional mapping
-	// declares the type of the message instead of a scalar to convert. mapType
-	// takes no part in scalar conversion in these modes.
-	converted := value
-	if !clientdubbo.IsJSONTextGenericMode(state.generic) {
-		mapped, mapErr := clientdubbo.MapTypes(mp.MapType, value)
-		if mapErr != nil {
-			return mapErr
-		}
-		converted = mapped
+	mapType := strings.TrimSpace(mp.MapType)
+	if mapType != "" && !clientdubbo.IsJSONTextGenericMode(state.generic) && !clientdubbo.IsSupportedMapType(mapType) {
+		return errors.Errorf("Invalid parameter type: %s", mapType)
 	}
 
 	if pos >= len(state.arguments) {
 		state.arguments = append(state.arguments, make([]any, pos+1-len(state.arguments))...)
 		state.paramTypes = append(state.paramTypes, make([]string, pos+1-len(state.paramTypes))...)
+		state.fields = append(state.fields, make([]string, pos+1-len(state.fields))...)
 	}
-	state.arguments[pos] = converted
-	state.paramTypes[pos] = strings.TrimSpace(mp.MapType)
+	state.arguments[pos] = value
+	state.fields[pos] = strings.TrimPrefix(mp.Name, "requestBody.")
+	state.paramTypes[pos] = mapType
 	state.hasPositional = true
 	return nil
 }
@@ -222,8 +215,8 @@ func (h *DubboHandler) readSourceValue(state *outboundBuildState, req *http.Requ
 	}
 }
 
-func (h *DubboHandler) applyOptMapping(state *outboundBuildState, mapTo string, value any, mapType string) error {
-	optKey := strings.TrimSpace(strings.TrimPrefix(mapTo, "opt."))
+func (h *DubboHandler) applyOptMapping(state *outboundBuildState, mp config.MappingParam, value any) error {
+	optKey := strings.TrimSpace(strings.TrimPrefix(mp.MapTo, "opt."))
 	switch optKey {
 	case "group":
 		return applyStringOptValue(&state.group, "Group", value)
@@ -239,8 +232,9 @@ func (h *DubboHandler) applyOptMapping(state *outboundBuildState, mapTo string, 
 			return err
 		}
 		state.optValues = values
-		if state.optTypes == nil && strings.TrimSpace(mapType) != "" {
-			types, err := h.normalizeOptTypes(mapType)
+		state.optField = strings.TrimPrefix(mp.Name, "requestBody.")
+		if state.optTypes == nil && strings.TrimSpace(mp.MapType) != "" {
+			types, err := h.normalizeOptTypes(mp.MapType)
 			if err != nil {
 				return err
 			}
@@ -255,9 +249,9 @@ func (h *DubboHandler) applyOptMapping(state *outboundBuildState, mapTo string, 
 		state.optTypes = types
 		return nil
 	case "application":
-		return errors.Errorf("deprecated opt mapping: %s", mapTo)
+		return errors.Errorf("deprecated opt mapping: %s", mp.MapTo)
 	default:
-		return errors.Errorf("unknown opt mapping: %s", mapTo)
+		return errors.Errorf("unknown opt mapping: %s", mp.MapTo)
 	}
 }
 
@@ -460,21 +454,18 @@ func (h *DubboHandler) finalizeArgumentsAndTypes(state *outboundBuildState, ir c
 		return errors.New("direct generic invoke requires parameterTypes")
 	}
 
-	// Registry mode keeps the historical behavior of inferring omitted Java types.
-	inferred := clientdubbo.InferJavaClassNames(state.arguments)
-	if len(inferred) < len(state.arguments) {
-		inferred = append(inferred, make([]string, len(state.arguments)-len(inferred))...)
+	// Registry mode applies positional mapType before inferring omitted types.
+	if !state.hasPositional {
+		state.paramTypes = make([]string, len(state.arguments))
 	}
-
-	paramTypes := make([]string, len(state.arguments))
-	for i := range state.arguments {
-		if i < len(state.paramTypes) && strings.TrimSpace(state.paramTypes[i]) != "" {
-			paramTypes[i] = strings.TrimSpace(state.paramTypes[i])
-			continue
+	if err := h.coerceDeclaredArguments(state); err != nil {
+		return err
+	}
+	for i, name := range clientdubbo.InferJavaClassNames(state.arguments) {
+		if state.paramTypes[i] == "" {
+			state.paramTypes[i] = name
 		}
-		paramTypes[i] = inferred[i]
 	}
-	state.paramTypes = paramTypes
 	return nil
 }
 
@@ -483,16 +474,44 @@ func (h *DubboHandler) coerceDeclaredArguments(state *outboundBuildState) error 
 		return errors.New("direct generic invoke requires values to match parameterTypes")
 	}
 
-	values := make([]any, len(state.arguments))
 	for i, value := range state.arguments {
-		mapped, err := clientdubbo.CoerceDirectInvokeValue(state.paramTypes[i], value)
+		var field string
+		if state.hasPositional {
+			field = state.fields[i]
+		} else {
+			field = fmt.Sprintf("%s[%d]", state.optField, i)
+		}
+		mapped, err := clientdubbo.CoerceArgument(field, state.paramTypes[i], value)
 		if err != nil {
 			return err
 		}
-		values[i] = mapped
+		state.arguments[i] = mapped
 	}
-	state.arguments = values
-	return nil
+	_, err := restoreUntypedNumbers(state.arguments)
+	return err
+}
+
+// Preserve the previous float64 representation for undeclared numbers, including
+// fields inside POJOs. Run after all mappings in case they share a body field.
+func restoreUntypedNumbers(value any) (any, error) {
+	var err error
+	switch v := value.(type) {
+	case json.Number:
+		return v.Float64()
+	case []any:
+		for i, item := range v {
+			if v[i], err = restoreUntypedNumbers(item); err != nil {
+				return nil, errors.Wrapf(err, "[%d]", i)
+			}
+		}
+	case map[string]any:
+		for key, item := range v {
+			if v[key], err = restoreUntypedNumbers(item); err != nil {
+				return nil, errors.Wrap(err, key)
+			}
+		}
+	}
+	return value, nil
 }
 
 // finalizeJSONTextArguments renders the mapped value as the single JSON text

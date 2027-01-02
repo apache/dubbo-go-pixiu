@@ -835,21 +835,25 @@ func TestReadRequestBody(t *testing.T) {
 		return req
 	}
 
-	t.Run("JSON text mode keeps integers exact", func(t *testing.T) {
-		decoded, err := handler.readRequestBody(newRequest(t, `{"id":9007199254740993}`), cst.GenericModeProtobufJSON)
+	t.Run("keeps integers exact until mapping", func(t *testing.T) {
+		decoded, err := handler.readRequestBody(newRequest(t, `{"id":9007199254740993}`))
 		require.NoError(t, err)
 		assert.Equal(t, json.Number("9007199254740993"), decoded["id"])
 	})
 
-	t.Run("map mode decodes numbers as float64", func(t *testing.T) {
-		decoded, err := handler.readRequestBody(newRequest(t, `{"id":1}`), cst.GenericModeMap)
+	t.Run("untyped map numbers retain float64 inference", func(t *testing.T) {
+		api := newTestAPI(config.IntegrationRequest{MappingParams: []config.MappingParam{
+			{Name: "requestBody.values", MapTo: "opt.values"},
+		}}, "")
+		out, err := handler.BuildOutbound(newRequest(t, `{"values":[1,{"ids":[2]}]}`), api)
 		require.NoError(t, err)
-		assert.IsType(t, float64(0), decoded["id"])
+		assert.Equal(t, []any{1.0, map[string]any{"ids": []any{2.0}}}, out.Arguments)
+		assert.Equal(t, []string{cst.JavaLangDoubleClassName, cst.JavaLangObjectClassName}, out.ParamTypes)
 	})
 
 	t.Run("body stays readable", func(t *testing.T) {
 		req := newRequest(t, `{"name":"test"}`)
-		_, err := handler.readRequestBody(req, cst.GenericModeMap)
+		_, err := handler.readRequestBody(req)
 		require.NoError(t, err)
 
 		raw, err := io.ReadAll(req.Body)
@@ -858,19 +862,19 @@ func TestReadRequestBody(t *testing.T) {
 	})
 
 	t.Run("empty body decodes to an empty object", func(t *testing.T) {
-		decoded, err := handler.readRequestBody(newRequest(t, " "), cst.GenericModeProtobufJSON)
+		decoded, err := handler.readRequestBody(newRequest(t, " "))
 		require.NoError(t, err)
 		assert.Empty(t, decoded)
 	})
 
 	t.Run("a second document is rejected", func(t *testing.T) {
-		_, err := handler.readRequestBody(newRequest(t, `{"a":1} {"b":2}`), cst.GenericModeProtobufJSON)
+		_, err := handler.readRequestBody(newRequest(t, `{"a":1} {"b":2}`))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "single JSON object")
 	})
 
 	t.Run("trailing content is rejected", func(t *testing.T) {
-		_, err := handler.readRequestBody(newRequest(t, `{"a":1} x`), cst.GenericModeProtobufJSON)
+		_, err := handler.readRequestBody(newRequest(t, `{"a":1} x`))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid character")
 	})
