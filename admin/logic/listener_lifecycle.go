@@ -341,7 +341,7 @@ func (s *ListenerDraftStore) publish(ctx context.Context, draft ListenerDraft, o
 	if draft.Revision != expectedRevision {
 		return ListenerPublishResult{}, fmt.Errorf("%w: draft revision changed", ErrListenerPublishConflict)
 	}
-	registry, err := schema.NewBuiltinRegistry()
+	registry, err := schema.DefaultRegistry()
 	if err != nil {
 		return ListenerPublishResult{}, err
 	}

@@ -20,6 +20,7 @@ package logic
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 )
 
@@ -238,4 +239,89 @@ func TestListenerPublishGuardsConcurrentClusterDeletion(t *testing.T) {
 	require.True(t, triggered)
 	require.True(t, errors.Is(err, ErrListenerPublishConflict) || errors.Is(err, ErrListenerClusterNotFound))
 	require.False(t, kv.fakeHasKey(store.runtimeKey("http-gateway")))
+}
+
+func TestListenerExtensionValidatorBlocksPublishAndRollback(t *testing.T) {
+	registry, err := schema.DefaultRegistry()
+	require.NoError(t, err)
+
+	const forbiddenFilter = "dgp.filter.http.forbidden.listener"
+	var enforceForbidden atomic.Bool
+	t.Cleanup(func() { enforceForbidden.Store(false) })
+
+	err = registry.RegisterValidator(schema.KindAdminListener, func(object schema.AdminObject) []schema.ValidationIssue {
+		if !enforceForbidden.Load() {
+			return nil
+		}
+		rawFilters, _ := object.Spec["httpFilters"].([]any)
+		for _, item := range rawFilters {
+			entry, ok := item.(map[string]any)
+			if ok && entry["name"] == forbiddenFilter {
+				return []schema.ValidationIssue{{
+					Path:    "spec.httpFilters",
+					Code:    "forbidden_filter",
+					Message: "forbidden filter",
+				}}
+			}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	listenerWithFilter := func(name string, port int, filterName string) schema.AdminObject {
+		obj := testListenerObject(name, "0.0.0.0", port, "backend")
+		obj.Spec["httpFilters"] = []any{map[string]any{"name": filterName}}
+		return obj
+	}
+
+	store, clusterStore, kv := newTestListenerDraftStore(t)
+	ctx := context.Background()
+	require.NoError(t, clusterStore.CreateRuntime(ctx, &legacyconfig.Cluster{
+		Name: "backend", Type: "Static", Address: "127.0.0.1", Port: 20880,
+	}))
+
+	// Seed a published listener whose history revision 1 contains the forbidden filter.
+	draft, err := store.CreateDraft(ctx, listenerWithFilter("http-ext", 8896, forbiddenFilter))
+	require.NoError(t, err)
+	first, err := store.Publish(ctx, draft.ID, draft.Revision)
+	require.NoError(t, err)
+
+	updated, err := store.UpdateDraft(ctx, draft.ID, listenerWithFilter("http-ext", 8896, "dgp.filter.http.httpproxy"), first.DraftRevision)
+	require.NoError(t, err)
+	second, err := store.Publish(ctx, updated.ID, updated.Revision)
+	require.NoError(t, err)
+
+	runtimeBefore := append([]byte(nil), kv.fakeValue(store.runtimeKey("http-ext"))...)
+	genBefore, _, err := store.readNumber(ctx, store.lifecycleKey())
+	require.NoError(t, err)
+
+	enforceForbidden.Store(true)
+
+	// Preview/validate path rejects via the same default registry.
+	var issues schema.ValidationErrors
+	_, err = schema.CompileAdminListener(registry, listenerWithFilter("http-ext-preview", 8897, forbiddenFilter))
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "forbidden_filter", issues[0].Code)
+
+	// Publish must fail without writing runtime or history.
+	blockedDraft, err := store.CreateDraft(ctx, listenerWithFilter("http-ext-blocked", 8897, forbiddenFilter))
+	require.NoError(t, err)
+	_, err = store.Publish(ctx, blockedDraft.ID, blockedDraft.Revision)
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "forbidden_filter", issues[0].Code)
+	require.False(t, kv.fakeHasKey(store.runtimeKey("http-ext-blocked")))
+	require.False(t, kv.fakeHasPrefix(store.historyPrefix("http-ext-blocked")))
+
+	// Rollback to historical revision containing the forbidden filter must fail without mutating runtime or history.
+	_, err = store.Rollback(ctx, draft.ID, first.HistoryRevision, second.DraftRevision)
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "forbidden_filter", issues[0].Code)
+	require.Equal(t, runtimeBefore, kv.fakeValue(store.runtimeKey("http-ext")))
+	history, err := store.History(ctx, draft.ID)
+	require.NoError(t, err)
+	require.Len(t, history, 2)
+
+	genAfter, _, err := store.readNumber(ctx, store.lifecycleKey())
+	require.NoError(t, err)
+	require.Equal(t, genBefore, genAfter)
 }
