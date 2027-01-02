@@ -58,6 +58,7 @@ var JTypeMapper = map[string]reflect.Type{
 	JavaPrimitiveString:     reflect.TypeOf(""),
 	JavaLangStringClassName: reflect.TypeOf(""),
 	JavaPrimitiveChar:       reflect.TypeOf(""),
+	JavaPrimitiveByte:       reflect.TypeOf(int8(0)),
 	JavaPrimitiveShort:      reflect.TypeOf(int16(0)),
 	JavaPrimitiveInt:        reflect.TypeOf(int(0)),
 	JavaPrimitiveLong:       reflect.TypeOf(int64(0)),
