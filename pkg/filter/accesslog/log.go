@@ -20,6 +20,7 @@ package accesslog
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -76,8 +77,15 @@ func (alw *AccessLogWriter) writeLogToFile(ald AccessLogData) {
 	_ = WriteToFile(alm, alc.OutPutPath)
 }
 
+// writeFileMu keeps writers that share a file from rotating it twice, which
+// would replace the previous day's log.
+var writeFileMu sync.Mutex
+
 // WriteToFile write message to access log file
 func WriteToFile(accessLogMsg string, filePath string) error {
+	writeFileMu.Lock()
+	defer writeFileMu.Unlock()
+
 	pd := filepath.Dir(filePath)
 	if _, err := os.Stat(pd); err != nil {
 		if os.IsExist(err) {
@@ -89,40 +97,42 @@ func WriteToFile(accessLogMsg string, filePath string) error {
 			return err
 		}
 	}
+	rotateByDay(filePath)
 	logFile, err := os.OpenFile(filePath, os.O_CREATE|os.O_APPEND|os.O_RDWR, constant.LogFileMode)
 	if err != nil {
 		logger.Warnf("can not open the access log file: %s, %v", filePath, err)
 		return err
 	}
-	now := time.Now().Format(constant.FileDateFormat)
-	fileInfo, err := logFile.Stat()
-	if err != nil {
-		logger.Warnf("can not get the info of access log file: %s, %v", filePath, err)
-		return err
-	}
-	last := fileInfo.ModTime().Format(constant.FileDateFormat)
-
-	// this is confused.
-	// for example, if the last = '2020-03-04'
-	// and today is '2020-03-05'
-	// we will create one new file to log access data
-	// By this way, we can split the access log based on days.
-	if now != last {
-		err = os.Rename(fileInfo.Name(), fileInfo.Name()+"."+now)
-		if err != nil {
-			logger.Warnf("can not rename access log file: %s, %v", fileInfo.Name(), err)
-			return err
-		}
-		logFile, err = os.OpenFile(fileInfo.Name(), os.O_CREATE|os.O_APPEND|os.O_RDWR, constant.LogFileMode)
-		if err != nil {
-			logger.Warnf("can not open access log file: %s, %v", fileInfo.Name(), err)
-			return err
-		}
-	}
+	defer logFile.Close()
 	_, err = logFile.WriteString(accessLogMsg + "\n")
 	if err != nil {
-		logger.Warnf("can not write to access log file: %s, v%", fileInfo.Name(), err)
+		logger.Warnf("can not write to access log file: %s, %v", filePath, err)
 		return err
 	}
 	return nil
+}
+
+// rotateByDay renames the log file if it was last written on another day, so
+// that the access log is split by days. For example, if the file was last
+// written on 2020-03-04 and today is 2020-03-05, it is renamed and the next
+// write creates a new file. If that fails, the current file stays in use. Links
+// and devices, such as /dev/stdout, are never renamed.
+func rotateByDay(filePath string) {
+	fileInfo, err := os.Lstat(filePath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			logger.Warnf("can not get the info of access log file: %s, %v", filePath, err)
+		}
+		return
+	}
+	if !fileInfo.Mode().IsRegular() {
+		return
+	}
+	now := time.Now().Format(constant.FileDateFormat)
+	if now == fileInfo.ModTime().Format(constant.FileDateFormat) {
+		return
+	}
+	if err = os.Rename(filePath, filePath+"."+now); err != nil {
+		logger.Warnf("can not rename access log file: %s, %v", filePath, err)
+	}
 }

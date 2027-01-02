@@ -21,8 +21,12 @@ import (
 	"bytes"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -123,5 +127,91 @@ func TestEncodeWithoutDecodeReportsBoundedLatency(t *testing.T) {
 		if assert.NoError(t, parseErr) {
 			assert.Less(t, time.Duration(latency), time.Minute)
 		}
+	}
+}
+
+func TestWriteToFileAcrossDays(t *testing.T) {
+	filePath := filepath.Join(t.TempDir(), "access.log")
+	assert.NoError(t, WriteToFile("yesterday", filePath))
+	yesterday := time.Now().AddDate(0, 0, -1)
+	assert.NoError(t, os.Chtimes(filePath, yesterday, yesterday))
+
+	// Two listeners can log to the same file. Only one of them may rotate it.
+	const writers = 20
+	var wg sync.WaitGroup
+	for range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			assert.NoError(t, WriteToFile("today", filePath))
+		}()
+	}
+	wg.Wait()
+
+	current, err := os.ReadFile(filePath)
+	assert.NoError(t, err)
+	assert.Equal(t, strings.Repeat("today\n", writers), string(current))
+
+	rotated, err := filepath.Glob(filePath + ".*")
+	assert.NoError(t, err)
+	if assert.Len(t, rotated, 1) {
+		previous, readErr := os.ReadFile(rotated[0])
+		assert.NoError(t, readErr)
+		assert.Equal(t, "yesterday\n", string(previous))
+	}
+}
+
+func TestWriteToFileKeepsLoggingWhenRotationFails(t *testing.T) {
+	filePath := filepath.Join(t.TempDir(), "access.log")
+	assert.NoError(t, WriteToFile("yesterday", filePath))
+	yesterday := time.Now().AddDate(0, 0, -1)
+	assert.NoError(t, os.Chtimes(filePath, yesterday, yesterday))
+	// A directory in the way makes the rename fail.
+	assert.NoError(t, os.Mkdir(filePath+"."+time.Now().Format(constant.FileDateFormat), os.ModePerm))
+
+	assert.NoError(t, WriteToFile("today", filePath))
+
+	content, err := os.ReadFile(filePath)
+	assert.NoError(t, err)
+	assert.Equal(t, "yesterday\ntoday\n", string(content))
+}
+
+func TestWriteToFileDoesNotRenameLink(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "access.log")
+	assert.NoError(t, WriteToFile("yesterday", target))
+	yesterday := time.Now().AddDate(0, 0, -1)
+	assert.NoError(t, os.Chtimes(target, yesterday, yesterday))
+	link := filepath.Join(t.TempDir(), "stdout")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("can not create a symbolic link: %v", err)
+	}
+	assert.NoError(t, WriteToFile("today", link))
+
+	linked, err := os.Readlink(link)
+	assert.NoError(t, err)
+	assert.Equal(t, target, linked)
+	content, err := os.ReadFile(target)
+	assert.NoError(t, err)
+	assert.Equal(t, "yesterday\ntoday\n", string(content))
+}
+
+func TestWriteToFileClosesFile(t *testing.T) {
+	const fdDir = "/proc/self/fd"
+	if _, err := os.Stat(fdDir); err != nil {
+		t.Skipf("%s is not available", fdDir)
+	}
+	// Collecting an unreachable os.File closes it, which would hide a leak.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+
+	filePath := filepath.Join(t.TempDir(), "access.log")
+	for range 10 {
+		assert.NoError(t, WriteToFile("msg", filePath))
+	}
+
+	fds, err := os.ReadDir(fdDir)
+	assert.NoError(t, err)
+	for _, fd := range fds {
+		target, _ := os.Readlink(filepath.Join(fdDir, fd.Name()))
+		assert.NotEqual(t, filePath, target, "access log file is still open")
 	}
 }
