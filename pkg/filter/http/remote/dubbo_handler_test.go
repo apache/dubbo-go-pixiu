@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -201,6 +202,53 @@ func TestBuildOutboundParameterTypesPriority(t *testing.T) {
 		assert.Equal(t, []string{cst.JavaLangStringClassName}, outbound.ParamTypes)
 		assert.Equal(t, []any{"alice"}, outbound.Arguments)
 	})
+}
+
+func TestBuildOutboundDeclaredIntegers(t *testing.T) {
+	const large, max = int64(9007199254740993), int64(9223372036854775807)
+	values := config.MappingParam{Name: "requestBody.values", MapTo: "opt.values"}
+	id := config.MappingParam{Name: "requestBody.id", MapTo: "0", MapType: "double"}
+	ids := config.MappingParam{Name: "requestBody.ids", MapTo: "0", MapType: "java.lang.Long[]"}
+	unknown := config.MappingParam{Name: "requestBody.id", MapTo: "0", MapType: "unknown"}
+	for _, tc := range []struct {
+		mapping config.MappingParam
+		types   []string
+		body    string
+		want    any
+		wantErr string
+	}{
+		{values, []string{"long"}, `{"values":[9007199254740993]}`, large, ""},
+		{values, []string{"long"}, `{"values":[9223372036854775807]}`, max, ""},
+		{values, []string{"long"}, `{"values":["9223372036854775807"]}`, max, ""},
+		{values, []string{"long[]"}, `{"values":[[9007199254740993,-9223372036854775808]]}`, []any{large, -max - 1}, ""},
+		{id, []string{"long"}, `{"id":9007199254740993}`, large, ""},
+		{ids, nil, `{"ids":[9007199254740993,"9223372036854775807"]}`, []any{large, max}, ""},
+		{values, []string{"long"}, `{"values":[1.5]}`, nil, "values[0]"},
+		{values, []string{"long"}, `{"values":[9223372036854775808]}`, nil, "values[0]"},
+		{values, []string{"long[]"}, `{"values":[[1,9223372036854775808]]}`, nil, "values[0][1]"},
+		{id, []string{"long"}, `{"id":1.5}`, nil, "id:"},
+		{ids, nil, `{"ids":[-9223372036854775809]}`, nil, "ids[0]"},
+		{unknown, nil, `{"id":1}`, nil, "Invalid parameter type"},
+		{values, []string{"java.lang.Integer"}, `{"values":[2147483648]}`, nil, "values[0]"},
+		{values, []string{"short"}, `{"values":["-32769"]}`, nil, "values[0]"},
+		{values, []string{"byte"}, `{"values":[128]}`, nil, "values[0]"},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			api := newTestAPI(config.IntegrationRequest{
+				DubboBackendConfig: config.DubboBackendConfig{ParameterTypes: tc.types},
+				MappingParams:      []config.MappingParam{tc.mapping},
+			}, "")
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(tc.body))
+			out, err := (&DubboHandler{}).BuildOutbound(req, api)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Nil(t, out)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []any{tc.want}, out.Arguments)
+		})
+	}
 }
 
 func TestBuildOutboundRejectsMixedPositionalAndOptValues(t *testing.T) {
