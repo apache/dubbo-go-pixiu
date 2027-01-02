@@ -184,3 +184,75 @@ func TestPluginGroupValidateRuntimeConstraints(t *testing.T) {
 	require.Equal(t, "metadata.name", issues[0].Path)
 	require.Equal(t, "immutable", issues[0].Code)
 }
+
+func TestPluginGroupDiffEscapesDottedAndBracketedFilterConfigKeys(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("dotted key vs nested object", func(t *testing.T) {
+		store, kv := newTestPluginGroupDraftStore(t)
+		published := schema.PluginGroup{
+			Name: "dotted-keys",
+			HTTPFilters: []schema.PluginGroupFilter{{
+				Name:   "dgp.filter.http.custom",
+				Config: map[string]any{"a.b": 1},
+			}},
+		}
+		raw, err := yaml.Marshal(published)
+		require.NoError(t, err)
+		kv.fakePut(store.runtimeKey("dotted-keys"), raw)
+
+		draft, err := store.CreateFromPublished(ctx, "dotted-keys")
+		require.NoError(t, err)
+
+		updatedObj := draft.Object.Clone()
+		filters := updatedObj.Spec["httpFilters"].([]any)
+		filters[0].(map[string]any)["config"] = map[string]any{"a": map[string]any{"b": 1}}
+		_, err = store.UpdateDraft(ctx, draft.ID, updatedObj, draft.Revision)
+		require.NoError(t, err)
+
+		status, err := store.Status(ctx, draft.ID)
+		require.NoError(t, err)
+		require.True(t, status.Dirty)
+
+		diff, err := store.Diff(ctx, draft.ID)
+		require.NoError(t, err)
+		require.Equal(t, []PluginGroupDiffChange{
+			{Path: "spec.httpFilters[0].config.a.b", Before: nil, After: float64(1)},
+			{Path: `spec.httpFilters[0].config["a.b"]`, Before: float64(1), After: nil},
+		}, diff.Changes)
+	})
+
+	t.Run("bracketed key vs slice", func(t *testing.T) {
+		store, kv := newTestPluginGroupDraftStore(t)
+		published := schema.PluginGroup{
+			Name: "bracketed-keys",
+			HTTPFilters: []schema.PluginGroupFilter{{
+				Name:   "dgp.filter.http.custom",
+				Config: map[string]any{"items[0]": "v1"},
+			}},
+		}
+		raw, err := yaml.Marshal(published)
+		require.NoError(t, err)
+		kv.fakePut(store.runtimeKey("bracketed-keys"), raw)
+
+		draft, err := store.CreateFromPublished(ctx, "bracketed-keys")
+		require.NoError(t, err)
+
+		updatedObj := draft.Object.Clone()
+		filters := updatedObj.Spec["httpFilters"].([]any)
+		filters[0].(map[string]any)["config"] = map[string]any{"items": []any{"v1"}}
+		_, err = store.UpdateDraft(ctx, draft.ID, updatedObj, draft.Revision)
+		require.NoError(t, err)
+
+		status, err := store.Status(ctx, draft.ID)
+		require.NoError(t, err)
+		require.True(t, status.Dirty)
+
+		diff, err := store.Diff(ctx, draft.ID)
+		require.NoError(t, err)
+		require.Equal(t, []PluginGroupDiffChange{
+			{Path: "spec.httpFilters[0].config.items[0]", Before: nil, After: "v1"},
+			{Path: `spec.httpFilters[0].config["items[0]"]`, Before: "v1", After: nil},
+		}, diff.Changes)
+	})
+}

@@ -20,6 +20,7 @@ package logic
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 )
 
@@ -244,4 +245,99 @@ func TestPluginGroupDirectCRUDCatalogDuplicateAndLegacyStagedPublish(t *testing.
 	genAfter, _, err := store.readNumber(ctx, store.lifecycleKey())
 	require.NoError(t, err)
 	require.Equal(t, genBefore+1, genAfter, "legacy staged publish must advance plugin-group-generation")
+}
+
+func TestPluginGroupExtensionValidatorBlocksAllWritePaths(t *testing.T) {
+	registry, err := schema.DefaultRegistry()
+	require.NoError(t, err)
+
+	const forbiddenFilter = "dgp.filter.http.forbidden.pg"
+	var enforceForbidden atomic.Bool
+	t.Cleanup(func() { enforceForbidden.Store(false) })
+
+	err = registry.RegisterValidator(schema.KindAdminPluginGroup, func(object schema.AdminObject) []schema.ValidationIssue {
+		if !enforceForbidden.Load() {
+			return nil
+		}
+		rawFilters, _ := object.Spec["httpFilters"].([]any)
+		for _, item := range rawFilters {
+			entry, ok := item.(map[string]any)
+			if ok && entry["name"] == forbiddenFilter {
+				return []schema.ValidationIssue{{
+					Path:    "spec.httpFilters",
+					Code:    "forbidden_filter",
+					Message: "forbidden filter",
+				}}
+			}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	store, kv := newTestPluginGroupDraftStore(t)
+	ctx := context.Background()
+
+	// Seed a published plugin group whose history revision 1 contains the forbidden filter.
+	draft, err := store.CreateDraft(ctx, testPluginGroupObject("pg-ext", "v1 forbidden", forbiddenFilter))
+	require.NoError(t, err)
+	first, err := store.Publish(ctx, draft.ID, draft.Revision)
+	require.NoError(t, err)
+
+	updated, err := store.UpdateDraft(ctx, draft.ID, testPluginGroupObject("pg-ext", "v2 allowed", constant.HTTPCorsFilter), first.DraftRevision)
+	require.NoError(t, err)
+	second, err := store.Publish(ctx, updated.ID, updated.Revision)
+	require.NoError(t, err)
+
+	runtimeBefore := append([]byte(nil), kv.fakeValue(store.runtimeKey("pg-ext"))...)
+	genBefore, _, err := store.readNumber(ctx, store.lifecycleKey())
+	require.NoError(t, err)
+
+	enforceForbidden.Store(true)
+
+	// Preview/validate path rejects via the same default registry.
+	var issues schema.ValidationErrors
+	_, err = schema.CompileAdminPluginGroup(registry, testPluginGroupObject("pg-preview", "blocked", forbiddenFilter))
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "forbidden_filter", issues[0].Code)
+
+	// Publish must fail without writing runtime or history.
+	blockedDraft, err := store.CreateDraft(ctx, testPluginGroupObject("pg-blocked", "blocked", forbiddenFilter))
+	require.NoError(t, err)
+	_, err = store.Publish(ctx, blockedDraft.ID, blockedDraft.Revision)
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "forbidden_filter", issues[0].Code)
+	require.False(t, kv.fakeHasKey(store.runtimeKey("pg-blocked")))
+	require.False(t, kv.fakeHasPrefix(store.historyPrefix("pg-blocked")))
+
+	// Rollback to historical revision containing the forbidden filter must fail without mutating runtime or history.
+	_, err = store.Rollback(ctx, draft.ID, first.HistoryRevision, second.DraftRevision)
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "forbidden_filter", issues[0].Code)
+	require.Equal(t, runtimeBefore, kv.fakeValue(store.runtimeKey("pg-ext")))
+	history, err := store.History(ctx, draft.ID)
+	require.NoError(t, err)
+	require.Len(t, history, 2)
+
+	// Direct CreatePublished must fail without writing.
+	_, err = store.CreatePublished(ctx, testPluginGroupObject("pg-direct-create", "blocked", forbiddenFilter))
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "forbidden_filter", issues[0].Code)
+	require.False(t, kv.fakeHasKey(store.runtimeKey("pg-direct-create")))
+
+	// Direct UpdatePublished must fail without overwriting runtime.
+	_, err = store.UpdatePublished(ctx, testPluginGroupObject("pg-ext", "blocked update", forbiddenFilter))
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "forbidden_filter", issues[0].Code)
+	require.Equal(t, runtimeBefore, kv.fakeValue(store.runtimeKey("pg-ext")))
+
+	// Legacy staged publish must fail without writing runtime.
+	kv.fakePut(store.legacyStagedPrefix()+"a-blocked", []byte("name: pg-staged-blocked\nhttp_filters:\n  - name: "+forbiddenFilter+"\n"))
+	err = store.PublishLegacyStaged(ctx)
+	require.ErrorAs(t, err, &issues)
+	require.Equal(t, "forbidden_filter", issues[0].Code)
+	require.False(t, kv.fakeHasKey(store.runtimeKey("pg-staged-blocked")))
+
+	genAfter, _, err := store.readNumber(ctx, store.lifecycleKey())
+	require.NoError(t, err)
+	require.Equal(t, genBefore, genAfter)
 }

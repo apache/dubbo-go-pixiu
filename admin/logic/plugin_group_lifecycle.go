@@ -247,7 +247,7 @@ func (s *PluginGroupDraftStore) publish(ctx context.Context, draft PluginGroupDr
 	if draft.Revision != expectedRevision {
 		return PluginGroupPublishResult{}, fmt.Errorf("%w: draft revision changed", ErrPluginGroupPublishConflict)
 	}
-	registry, err := schema.NewBuiltinRegistry()
+	registry, err := schema.DefaultRegistry()
 	if err != nil {
 		return PluginGroupPublishResult{}, err
 	}
@@ -483,7 +483,7 @@ func (s *PluginGroupDraftStore) writePublished(ctx context.Context, object schem
 	if err != nil {
 		return schema.PluginGroup{}, err
 	}
-	registry, err := schema.NewBuiltinRegistry()
+	registry, err := schema.DefaultRegistry()
 	if err != nil {
 		return schema.PluginGroup{}, err
 	}
@@ -612,7 +612,7 @@ func (s *PluginGroupDraftStore) compileLegacyStaged(stagedKey string, raw []byte
 	if strings.TrimSpace(object.Metadata.Name) == "" {
 		object.Metadata.Name = strings.TrimPrefix(stagedKey, s.legacyStagedPrefix())
 	}
-	registry, err := schema.NewBuiltinRegistry()
+	registry, err := schema.DefaultRegistry()
 	if err != nil {
 		return schema.CompiledPluginGroup{}, err
 	}

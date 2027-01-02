@@ -28,6 +28,7 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -440,5 +441,44 @@ func flattenPluginGroupObject(object schema.AdminObject, values map[string]any) 
 	if err := json.Unmarshal(encoded, &canonical); err != nil {
 		return fmt.Errorf("decode plugin group diff object: %w", err)
 	}
-	return flattenAdminObjectValue("", canonical, values)
+	flattenPluginGroupValue("", canonical, values)
+	return nil
+}
+
+func flattenPluginGroupValue(path string, value any, result map[string]any) {
+	switch typed := value.(type) {
+	case map[string]any:
+		if len(typed) == 0 {
+			result[path] = typed
+			return
+		}
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			flattenPluginGroupValue(joinPluginGroupDiffPath(path, key), typed[key], result)
+		}
+	case []any:
+		if len(typed) == 0 {
+			result[path] = typed
+			return
+		}
+		for index, item := range typed {
+			flattenPluginGroupValue(fmt.Sprintf("%s[%d]", path, index), item, result)
+		}
+	default:
+		result[path] = typed
+	}
+}
+
+func joinPluginGroupDiffPath(parent, key string) string {
+	if key == "" || strings.ContainsAny(key, ".[]\"\\") {
+		return parent + "[" + strconv.Quote(key) + "]"
+	}
+	if parent == "" {
+		return key
+	}
+	return parent + "." + key
 }
